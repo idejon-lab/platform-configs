@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "modules": {
+    "tf-module-virtual-network": {
+      "version": "v0.1.0",
+      "commit": "5d52c69049df5942b11a25739d366fa64ddc2586"
+    },
+    "tf-module-network-security-group": {
+      "version": "v0.1.0",
+      "commit": "99f112be74be81adeb66dc9a68b7b0588de26ac8"
+    },
+    "tf-module-route-table": {
+      "version": "v0.1.0",
+      "commit": "c5af6d16624183fd78f38b9f1c3d1112c3f731b0"
+    },
+    "tf-module-private-dns-zone": {
+      "version": "v0.1.0",
+      "commit": "5e3f49e7a96169027e4f2b53c04d228fa2e09496"
+    },
+    "tf-module-linux-vm": {
+      "version": "v0.1.0",
+      "commit": "a58b7b5fe565231c1d49fcb8b2eb5c9b43f9e80d"
+    }
+  }
+}

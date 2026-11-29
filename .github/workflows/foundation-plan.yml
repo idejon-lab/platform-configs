@@ -1,0 +1,37 @@
+name: Trusted foundation saved plan
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: foundation-state
+  cancel-in-progress: false
+jobs:
+  plan:
+    if: github.repository == 'idejon-lab/platform-configs' && github.ref == 'refs/heads/main' && vars.PLATFORM_DEPLOYMENT_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    environment: foundation-plan
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PLATFORM_DEPLOYMENT_ENABLED: ${{ vars.PLATFORM_DEPLOYMENT_ENABLED }}
+      BOOTSTRAP_RECEIPT_JSON: ${{ secrets.BOOTSTRAP_RECEIPT_JSON }}
+      FOUNDATION_TFVARS_JSON: ${{ secrets.FOUNDATION_TFVARS_JSON }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          path: platform-configs
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: 1.17.2
+          terraform_wrapper: false
+      - working-directory: platform-configs
+        run: python3 scripts/pipeline.py plan
+# Detailed plan binaries, JSON and logs go only to authenticated Azure Blob.
+# Obtain the manifest digest privately for the separate approval dispatch.

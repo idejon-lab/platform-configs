@@ -1,0 +1,10 @@
+.runtime/
+**/.terraform/
+**/*.tfstate*
+**/*.tfplan
+**/*.tfvars
+**/*.tfvars.json
+!**/*.tfvars.example.json
+__pycache__/
+*.pyc
+.DS_Store

@@ -1,0 +1,84 @@
+import json
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
+from cloud import Azure, BlobStore
+from enrollment_contract import validate_enrollment
+from protocol import Rejected
+
+class StubAzure:
+    config = {'artifact_storage':{'account_name':'fixtureaccount'}}
+    def token(self, scope):
+        return 'fixture-token'
+
+class BlobAdapterTests(unittest.TestCase):
+    def test_claim_uses_server_conditional_create(self):
+        store = BlobStore(StubAzure(), 'fixture-consumption')
+        with patch('cloud.request') as request:
+            store.create('foundation/123/1/consumed.json', b'{}')
+            args, kw = request.call_args
+            self.assertEqual(kw['method'],'PUT')
+            self.assertEqual(kw['headers']['If-None-Match'],'*')
+            self.assertEqual(kw['headers']['x-ms-blob-type'],'BlockBlob')
+            self.assertNotIn('sig=',args[0])
+    def test_blob_failure_does_not_retry_unconditionally(self):
+        store = BlobStore(StubAzure(), 'fixture-consumption')
+        with patch('cloud.request',side_effect=Rejected('conditional rejected')) as request:
+            with self.assertRaises(Rejected): store.create('foundation/123/1/consumed.json', b'{}')
+            self.assertEqual(request.call_count,1)
+    def test_path_traversal_and_sas_rejected(self):
+        store = BlobStore(StubAzure(), 'fixture-consumption')
+        for value in ['../x','/x','x?sig=secret','x#fragment']:
+            with self.assertRaises(Rejected): store.url(value)
+    def test_live_policy_must_be_locked_not_local_boolean(self):
+        config={'tenant_id':'11111111-1111-1111-1111-111111111111','subscription_id':'22222222-2222-2222-2222-222222222222','identities':{'foundation_apply':{'client_id':'33333333-3333-3333-3333-333333333333'}},'artifact_storage':{'account_name':'fixtureaccount','resource_group_name':'fixture-group'},'replay_protection_verified':True}
+        azure=Azure(config,'foundation_apply')
+        for value in [{'state':'Unlocked','immutabilityPeriodSinceCreationInDays':1},{'state':'Locked','immutabilityPeriodSinceCreationInDays':0}]:
+            with patch.object(azure,'token',return_value='fixture'),patch('cloud.request',return_value=json.dumps({'properties':value}).encode()),self.assertRaises(Rejected): azure.locked_days('fixture-consumption')
+        with patch.object(azure,'token',return_value='fixture'),patch('cloud.request',return_value=b'{"properties":{"state":"Locked","immutabilityPeriodSinceCreationInDays":1}}'):
+            self.assertEqual(azure.locked_days('fixture-consumption'),1)
+
+class EnrollmentTests(unittest.TestCase):
+    def fixture(self):
+        config={'schema_version':1,'tenant_id':'11111111-1111-1111-1111-111111111111','enrollment_client_id':'33333333-3333-3333-3333-333333333333','vault_uri':'https://fixturevault.vault.azure.net','secret_name':'arc-github-app','secret_version':'a'*32,'github_owner':'idejon-lab','execution_repository':'platform-execution','controller_namespace':'arc-systems','runner_namespace':'arc-runners','pool_name':'alz-mgmt-dev','controller_image':'ghcr.io/actions/gha-runner-scale-set-controller:0.13.0@sha256:'+'b'*64,'runner_image':'ghcr.io/idejon-lab/terraform-runner@sha256:'+'c'*64,'source_commit':'d'*40}
+        bootstrap={'tenant_id':config['tenant_id'],'identities':{'enrollment':{'client_id':config['enrollment_client_id']}},'vault':{'uri':config['vault_uri']+'/','arc_secret_name':'arc-github-app'},'artifact_storage':{'account_name':'fixtureaccount','bootstrap_artifacts_container':'runner-bootstrap'}}
+        tfvars={'bootstrap_artifacts':{'account_name':'fixtureaccount','container_name':'runner-bootstrap'},'runner_bootstrap':{'config_json':json.dumps(config),'bundle_url':'https://fixtureaccount.blob.core.windows.net/runner-bootstrap/bundle.tar.gz','bundle_sha256':'e'*64}}
+        return config,bootstrap,tfvars
+    def test_first_install_allows_absent_or_null_enrollment(self):
+        config,bootstrap,tfvars=self.fixture()
+        tfvars['runner_bootstrap']=None
+        self.assertIsNone(validate_enrollment(tfvars,bootstrap))
+        del tfvars['runner_bootstrap']
+        self.assertIsNone(validate_enrollment(tfvars,bootstrap))
+    def test_non_null_bootstrap_never_bypasses_strict_admission(self):
+        config,bootstrap,tfvars=self.fixture()
+        for value in [False, {}, {'config_json':'{}'}, 'pending']:
+            tfvars['runner_bootstrap']=value
+            with self.subTest(value=value),self.assertRaises(Rejected): validate_enrollment(tfvars,bootstrap)
+    def test_first_install_still_binds_artifact_target(self):
+        config,bootstrap,tfvars=self.fixture()
+        tfvars['runner_bootstrap']=None
+        tfvars['bootstrap_artifacts']['container_name']='other-container'
+        with self.assertRaises(Rejected): validate_enrollment(tfvars,bootstrap)
+    def test_valid_exact_config_json(self):
+        config,bootstrap,tfvars=self.fixture()
+        self.assertEqual(validate_enrollment(tfvars,bootstrap),config)
+    def test_schema_fields_cannot_smuggle_private_key(self):
+        config,bootstrap,tfvars=self.fixture()
+        config['github_app_private_key']='private-fixture'
+        tfvars['runner_bootstrap']['config_json']=json.dumps(config)
+        with self.assertRaises(Rejected): validate_enrollment(tfvars,bootstrap)
+    def test_identity_target_mismatch(self):
+        config,bootstrap,tfvars=self.fixture()
+        bootstrap['identities']['enrollment']['client_id']='44444444-4444-4444-4444-444444444444'
+        with self.assertRaises(Rejected): validate_enrollment(tfvars,bootstrap)
+    def test_sas_bundle_and_mutable_image_rejected(self):
+        config,bootstrap,tfvars=self.fixture()
+        tfvars['runner_bootstrap']['bundle_url']+='?sig=secret'
+        with self.assertRaises(Rejected): validate_enrollment(tfvars,bootstrap)
+        config['runner_image']='ghcr.io/idejon-lab/terraform-runner:latest'
+        tfvars['runner_bootstrap']['bundle_url']=tfvars['runner_bootstrap']['bundle_url'].split('?')[0]
+        tfvars['runner_bootstrap']['config_json']=json.dumps(config)
+        with self.assertRaises(Rejected): validate_enrollment(tfvars,bootstrap)

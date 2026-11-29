@@ -1,0 +1,17 @@
+#!/bin/sh
+# BLAST RADIUS: resource
+# TICKET: local-development-source-review-required-before-apply
+set -eu
+umask 077
+install -d -m 0700 /var/lib/idejon-lab /opt/idejon-lab
+curl --fail --location --proto '=https' --tlsv1.2 --retry 12 --retry-delay 10 --retry-all-errors --connect-timeout 15 --max-time 600 \
+  'https://github.com/k3s-io/k3s/releases/download/${version}/k3s' -o /var/lib/idejon-lab/k3s.download
+printf '%s  %s\n' '${sha256}' '/var/lib/idejon-lab/k3s.download' | sha256sum -c -
+install -m 0755 /var/lib/idejon-lab/k3s.download /usr/local/bin/k3s
+rm /var/lib/idejon-lab/k3s.download
+systemctl daemon-reload
+systemctl enable --now k3s
+timeout 300 /usr/local/bin/k3s kubectl wait --for=condition=Ready node --all --timeout=290s
+/usr/local/bin/k3s secrets-encrypt status | grep -q 'Encryption Status: Enabled'
+test "$(stat -c '%a:%U' /etc/rancher/k3s/k3s.yaml)" = '600:root'
+touch /var/lib/idejon-lab/k3s-ready

@@ -1,0 +1,125 @@
+"""Small fail-closed REST adapters. Never print HTTP responses or access tokens."""
+import json
+from email.utils import formatdate
+import os
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+from protocol import Rejected
+
+UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\Z")
+ACCOUNT = re.compile(r"[a-z0-9]{3,24}\Z")
+CONTAINER = re.compile(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\Z")
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        raise Rejected("redirects are forbidden")
+
+def request(url, *, headers=None, data=None, method=None):
+    try:
+        with urllib.request.build_opener(NoRedirect()).open(urllib.request.Request(url, headers=headers or {}, data=data, method=method), timeout=60) as response:
+            return response.read()
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        # HTTP errors can contain infrastructure details; intentionally do not forward them.
+        raise Rejected("remote request rejected") from None
+
+def github(path):
+    if not path.startswith("/repos/idejon-lab/"):
+        raise Rejected("unexpected GitHub API scope")
+    return json.loads(request("https://api.github.com" + path, headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}))
+
+def validate_environment(info, policies):
+    reviewer_rules = [r for r in info.get("protection_rules", []) if r.get("type") == "required_reviewers"]
+    if len(reviewer_rules) != 1:
+        raise Rejected("required environment reviewer not configured")
+    rule = reviewer_rules[0]
+    reviewers = rule.get("reviewers", [])
+    if len(reviewers) != 1 or reviewers[0].get("type") != "User" or reviewers[0].get("reviewer", {}).get("login") != "idejon" or rule.get("prevent_self_review") is not False:
+        raise Rejected("unexpected environment reviewer policy")
+    if info.get("can_admins_bypass") is not False:
+        raise Rejected("administrator environment bypass must be disabled")
+    if info.get("deployment_branch_policy") != {"protected_branches": False, "custom_branch_policies": True}:
+        raise Rejected("environment must use explicit main branch policy")
+    rules = policies.get("branch_policies", [])
+    if len(rules) != 1 or rules[0].get("name") != "main" or rules[0].get("type") != "branch":
+        raise Rejected("environment branch policy must be main only")
+
+def verify_environment(name):
+    repo = github("/repos/idejon-lab/platform-configs")
+    if repo.get("private") is not False or repo.get("default_branch") != "main":
+        raise Rejected("public approval repository policy mismatch")
+    prefix = "/repos/idejon-lab/platform-configs/environments/" + name
+    validate_environment(github(prefix), github(prefix + "/deployment-branch-policies"))
+
+def trusted_context(repository):
+    if os.environ.get("GITHUB_REPOSITORY") != repository or os.environ.get("GITHUB_REF") != "refs/heads/main" or os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch":
+        raise Rejected("trusted manual main workflow required")
+    if os.environ.get("GITHUB_RUN_ATTEMPT") != "1":
+        raise Rejected("reruns require a new plan and approval")
+    if os.environ.get("PLATFORM_DEPLOYMENT_ENABLED") != "true":
+        raise Rejected("deployment wiring has not been enabled")
+
+def load_config():
+    value = json.loads(os.environ["BOOTSTRAP_RECEIPT_JSON"])
+    if value.get("schema_version") != 1 or value.get("project") != "idejon-lab":
+        raise Rejected("invalid bootstrap receipt")
+    if not UUID.fullmatch(value.get("tenant_id", "")) or not UUID.fullmatch(value.get("subscription_id", "")):
+        raise Rejected("bootstrap target is missing")
+    artifact = value["artifact_storage"]
+    if not ACCOUNT.fullmatch(artifact["account_name"]):
+        raise Rejected("invalid storage account")
+    names = [artifact[k] for k in ("plans_container", "approvals_container", "consumption_container")]
+    if len(set(names)) != len(names) or any(not CONTAINER.fullmatch(n) for n in names):
+        raise Rejected("artifact containers must be distinct")
+    if value["github"]["owner"] != "idejon-lab" or value["github"]["foundation_repository"] != "platform-configs" or value["github"]["default_branch"] != "main":
+        raise Rejected("bootstrap GitHub binding mismatch")
+    return value
+
+class Azure:
+    def __init__(self, config, identity):
+        self.config = config
+        self.client = config["identities"][identity]["client_id"]
+        if not UUID.fullmatch(self.client):
+            raise Rejected("identity not configured")
+        self.tokens = {}
+    def token(self, scope):
+        if scope not in self.tokens:
+            endpoint = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+            if not endpoint.startswith("https://"):
+                raise Rejected("invalid OIDC endpoint")
+            sep = "&" if "?" in endpoint else "?"
+            oidc = json.loads(request(endpoint + sep + urllib.parse.urlencode({"audience": "api://AzureADTokenExchange"}), headers={"Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]}))["value"]
+            body = urllib.parse.urlencode({"client_id": self.client, "scope": scope, "grant_type": "client_credentials", "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer", "client_assertion": oidc}).encode()
+            result = json.loads(request("https://login.microsoftonline.com/" + self.config["tenant_id"] + "/oauth2/v2.0/token", data=body, headers={"Content-Type": "application/x-www-form-urlencoded"}))
+            self.tokens[scope] = result["access_token"]
+        return self.tokens[scope]
+    def store(self, container):
+        return BlobStore(self, container)
+    def locked_days(self, container):
+        a = self.config["artifact_storage"]
+        rg = urllib.parse.quote(a["resource_group_name"], safe="")
+        path = f'/subscriptions/{self.config["subscription_id"]}/resourceGroups/{rg}/providers/Microsoft.Storage/storageAccounts/{a["account_name"]}/blobServices/default/containers/{container}/immutabilityPolicies/default'
+        info = json.loads(request("https://management.azure.com" + path + "?api-version=2023-05-01", headers={"Authorization": "Bearer " + self.token("https://management.azure.com/.default")}))["properties"]
+        if info.get("state") != "Locked" or info.get("immutabilityPeriodSinceCreationInDays", 0) < 1:
+            raise Rejected("locked replay protection not deployed")
+        return info["immutabilityPeriodSinceCreationInDays"]
+
+class BlobStore:
+    def __init__(self, azure, container):
+        if not CONTAINER.fullmatch(container):
+            raise Rejected("invalid container")
+        self.azure, self.container = azure, container
+    def url(self, name):
+        if not name or name.startswith("/") or ".." in name or not re.fullmatch(r"[a-zA-Z0-9/_\-.]+", name):
+            raise Rejected("invalid artifact key")
+        account = self.azure.config["artifact_storage"]["account_name"]
+        return f"https://{account}.blob.core.windows.net/{self.container}/{name}"
+    def headers(self):
+        return {"Authorization": "Bearer " + self.azure.token("https://storage.azure.com/.default"), "x-ms-version": "2023-11-03", "x-ms-date": formatdate(usegmt=True)}
+    def read(self, name):
+        return request(self.url(name), headers=self.headers())
+    def create(self, name, content):
+        # Single REST PUT with server-side conditional creation. A 409/412 fails closed.
+        headers = self.headers() | {"x-ms-blob-type": "BlockBlob", "If-None-Match": "*", "Content-Type": "application/octet-stream"}
+        request(self.url(name), headers=headers, data=content, method="PUT")

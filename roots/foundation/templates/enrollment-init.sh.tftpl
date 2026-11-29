@@ -1,0 +1,19 @@
+# BLAST RADIUS: resource
+# TICKET: idejon-lab-development-bootstrap
+# Appended to the K3s readiness extension only in the explicit enrollment phase.
+if [ -f /var/lib/idejon-lab/enrollment.json ]; then
+  printf '%s\n' 'Installation receipt exists; changes require the reviewed rotation procedure' >&2
+  exit 1
+fi
+install -d -m 0700 /etc/idejon-lab
+umask 077
+printf '%s' '${config_base64}' | base64 --decode > /etc/idejon-lab/enrollment.json.new
+chmod 0600 /etc/idejon-lab/enrollment.json.new
+mv /etc/idejon-lab/enrollment.json.new /etc/idejon-lab/enrollment.json
+python3 /usr/local/sbin/idejon-download-bundle.py /etc/idejon-lab/enrollment.json \
+  '${bundle_url}' '${bundle_sha256}' '${artifact_account}' '${artifact_container}' /var/lib/idejon-lab/runner-bootstrap.tar.gz
+python3 /usr/local/sbin/idejon-extract-bundle.py /var/lib/idejon-lab/runner-bootstrap.tar.gz /opt/idejon-lab
+rm /var/lib/idejon-lab/runner-bootstrap.tar.gz
+systemctl enable idejon-runner-enrollment
+systemctl start idejon-runner-enrollment
+test -f /var/lib/idejon-lab/enrollment.json

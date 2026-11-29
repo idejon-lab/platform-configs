@@ -1,0 +1,31 @@
+#!/bin/sh
+# BLAST RADIUS: resource
+# TICKET: local-development-source-review-required-before-apply
+set -eu
+install -d -m 0700 /etc/wireguard /var/lib/idejon-lab
+umask 077
+if [ ! -s /etc/wireguard/server.key ]; then wg genkey > /etc/wireguard/server.key; fi
+wg pubkey < /etc/wireguard/server.key > /etc/wireguard/server.pub
+# Public key only: available to authenticated administrators in boot diagnostics.
+printf 'WIREGUARD_SERVER_PUBLIC_KEY='
+cat /etc/wireguard/server.pub
+key=$(cat /etc/wireguard/server.key)
+cat > /etc/wireguard/wg0.conf <<EOF
+[Interface]
+Address = ${server_address}
+ListenPort = 51820
+PrivateKey = $key
+[Peer]
+PublicKey = ${client_public_key}
+AllowedIPs = ${client_address}
+EOF
+chmod 0600 /etc/wireguard/wg0.conf
+sysctl --system
+nft -c -f /etc/nftables.conf
+systemctl enable --now nftables
+systemctl enable --now wg-quick@wg0
+systemctl enable dnsmasq
+systemctl restart dnsmasq
+systemctl is-active nftables wg-quick@wg0 dnsmasq
+test "$(sysctl -n net.ipv4.ip_forward)" = 1
+touch /var/lib/idejon-lab/nva-ready
