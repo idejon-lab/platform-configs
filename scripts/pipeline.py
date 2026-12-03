@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tarfile
 import uuid
 from enrollment_contract import validate_enrollment
 from protocol import Rejected, approve, canonical, consume, digest, plan_counts, run_key, validate_manifest, verify
@@ -181,14 +182,30 @@ def plan(config):
         planfile = RUNTIME / "plan.tfplan"
         child(["terraform", "-chdir=roots/foundation", "plan", "-input=false", "-no-color", "-lock-timeout=60s", "-var-file=" + str(RUNTIME / "foundation.tfvars.json"), "-out=" + str(planfile)], log)
         raw_json = child(["terraform", "-chdir=roots/foundation", "show", "-json", str(planfile)], RUNTIME / "show.log")
-        counts = plan_counts(json.loads(raw_json))
+        parsed = json.loads(raw_json)
+        counts = plan_counts(parsed)
         now = datetime.now(timezone.utc)
         manifest = {"schema_version": 1, "repository": "idejon-lab/platform-configs", "source_commit": os.environ["GITHUB_SHA"], "target": "foundation", "executor": "foundation-public", "run_id": os.environ["GITHUB_RUN_ID"], "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"], "plan_sha256": digest(planfile.read_bytes()), "created_at": now.isoformat(), "expires_at": (now + timedelta(hours=1)).isoformat(), "terraform_version": TF, "toolchain_sha256": toolchain(), "target_sha256": target_digest(config)}
         validate_manifest(manifest)
         store.create(key + "/plan.tfplan", planfile.read_bytes())
         store.create(key + "/plan.json", raw_json)
         store.create(key + "/manifest.json", canonical(manifest))
+        # Package only review files; never upload the runtime directory.
+        text = child(["terraform", "-chdir=roots/foundation", "show", "-no-color", str(planfile)], RUNTIME / "show-text.log")
+        archive = RUNTIME / "review.tar.gz"
+        with tarfile.open(archive, "w:gz") as review:
+            for name, content in (("plan.txt", text), ("plan.json", raw_json), ("manifest.json", canonical(manifest))):
+                path = RUNTIME / name
+                path.write_bytes(content)
+                review.add(path, arcname=name)
+        recipient = os.environ["PLAN_AGE_RECIPIENT"]
+        if not re.fullmatch(r"age1[a-z0-9]{58}", recipient):
+            raise Rejected("invalid plan review recipient")
+        child(["age", "-r", recipient, "-o", str(ROOT / "plan-review.tar.gz.age"), str(archive)], RUNTIME / "age.log")
         output("planned", counts)
+        for item in parsed.get("resource_changes", []):
+            # type and name are static Terraform source labels. Addresses can include private instance keys.
+            print(json.dumps({"type": item["type"], "label": item["name"], "actions": item["change"]["actions"]}))
     finally:
         if log.exists():
             store.create(key + "/terraform.log", log.read_bytes())
