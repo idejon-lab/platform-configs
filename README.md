@@ -1,8 +1,8 @@
 # idejon-lab platform configurations
 
-Draft public infrastructure configuration and deployment controls. Nothing in this repository has been deployed by this work. Keep actual tenant/subscription IDs, bootstrap receipts, operator addresses, inputs, state, plans and logs outside public source.
+Published MIT-licensed public infrastructure configuration and deployment controls. Nothing in this repository has been deployed by this work. Keep actual tenant/subscription IDs, bootstrap receipts, operator addresses, inputs, state, plans and logs outside public source.
 
-The initial `roots/foundation` deployment runs on GitHub-hosted runners and builds the network and dedicated amd64 K3s host needed before private runners exist. Private application/environment state and execution are a later activation milestone. Source is suitable for a public GitHub Free repository; Jon (`idejon`) is the sole development reviewer and may approve his own runs.
+The initial `roots/foundation` deployment is designed for GitHub-hosted runners and builds the network and dedicated amd64 K3s host needed before private runners exist. Private application/environment state and execution are a later activation milestone. This repository is public on GitHub Free; Jon (`idejon`) is the sole development reviewer and may approve his own runs.
 
 ## Current readiness
 
