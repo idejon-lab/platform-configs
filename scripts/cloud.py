@@ -16,6 +16,11 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         raise Rejected("redirects are forbidden")
 
+class AzureTokenFailure(Rejected):
+    def __init__(self, stage):
+        self.stage = stage
+        super().__init__("Azure OIDC token request rejected")
+
 def request(url, *, headers=None, data=None, method=None):
     try:
         with urllib.request.build_opener(NoRedirect()).open(urllib.request.Request(url, headers=headers or {}, data=data, method=method), timeout=60) as response:
@@ -85,14 +90,20 @@ class Azure:
         self.tokens = {}
     def token(self, scope):
         if scope not in self.tokens:
-            endpoint = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
-            if not endpoint.startswith("https://"):
-                raise Rejected("invalid OIDC endpoint")
-            sep = "&" if "?" in endpoint else "?"
-            oidc = json.loads(request(endpoint + sep + urllib.parse.urlencode({"audience": "api://AzureADTokenExchange"}), headers={"Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]}))["value"]
+            try:
+                endpoint = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+                if not endpoint.startswith("https://"):
+                    raise Rejected("invalid OIDC endpoint")
+                sep = "&" if "?" in endpoint else "?"
+                oidc = json.loads(request(endpoint + sep + urllib.parse.urlencode({"audience": "api://AzureADTokenExchange"}), headers={"Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]}))["value"]
+            except Exception:
+                raise AzureTokenFailure("github-oidc-token") from None
             body = urllib.parse.urlencode({"client_id": self.client, "scope": scope, "grant_type": "client_credentials", "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer", "client_assertion": oidc}).encode()
-            result = json.loads(request("https://login.microsoftonline.com/" + self.config["tenant_id"] + "/oauth2/v2.0/token", data=body, headers={"Content-Type": "application/x-www-form-urlencoded"}))
-            self.tokens[scope] = result["access_token"]
+            try:
+                result = json.loads(request("https://login.microsoftonline.com/" + self.config["tenant_id"] + "/oauth2/v2.0/token", data=body, headers={"Content-Type": "application/x-www-form-urlencoded"}))
+                self.tokens[scope] = result["access_token"]
+            except Exception:
+                raise AzureTokenFailure("entra-token-exchange") from None
         return self.tokens[scope]
     def store(self, container):
         return BlobStore(self, container)

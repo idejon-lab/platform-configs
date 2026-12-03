@@ -4,7 +4,7 @@ import sys
 import unittest
 from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
-from cloud import Azure, BlobStore
+from cloud import Azure, AzureTokenFailure, BlobStore
 from enrollment_contract import validate_enrollment
 from protocol import Rejected
 from pipeline import SmokeFailure, smoke
@@ -40,6 +40,16 @@ class BlobAdapterTests(unittest.TestCase):
             with patch.object(azure,'token',return_value='fixture'),patch('cloud.request',return_value=json.dumps({'properties':value}).encode()),self.assertRaises(Rejected): azure.locked_days('fixture-consumption')
         with patch.object(azure,'token',return_value='fixture'),patch('cloud.request',return_value=b'{"properties":{"state":"Locked","immutabilityPeriodSinceCreationInDays":1}}'):
             self.assertEqual(azure.locked_days('fixture-consumption'),1)
+    def test_oidc_exchange_failure_has_safe_stage(self):
+        config={'tenant_id':'11111111-1111-1111-1111-111111111111','identities':{'foundation_plan':{'client_id':'33333333-3333-3333-3333-333333333333'}}}
+        azure=Azure(config,'foundation_plan')
+        responses=[Rejected('private token endpoint detail'), b'{"value":"fixture-oidc-token"}', Rejected('private AAD response')]
+        expected=['github-oidc-token','entra-token-exchange']
+        for failure,stage in zip(([responses[0]],[responses[1],responses[2]]),expected):
+            with self.subTest(stage=stage), patch.dict('os.environ',{'ACTIONS_ID_TOKEN_REQUEST_URL':'https://token.example/oidc','ACTIONS_ID_TOKEN_REQUEST_TOKEN':'fixture'},clear=True), patch('cloud.request',side_effect=failure):
+                with self.assertRaises(AzureTokenFailure) as error: azure.token('https://storage.azure.com/.default')
+                self.assertEqual(error.exception.stage,stage)
+                self.assertNotIn('private',str(error.exception))
 
 class EnrollmentTests(unittest.TestCase):
     def fixture(self):

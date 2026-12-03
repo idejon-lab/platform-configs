@@ -13,7 +13,7 @@ import sys
 import uuid
 from enrollment_contract import validate_enrollment
 from protocol import Rejected, approve, canonical, consume, digest, plan_counts, run_key, validate_manifest, verify
-from cloud import Azure, github, load_config, request, trusted_context, verify_environment
+from cloud import Azure, AzureTokenFailure, github, load_config, request, trusted_context, verify_environment
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / ".runtime"
@@ -137,6 +137,8 @@ def smoke(config):
         stage = "lease-release"
         request(store.url(key) + "?comp=lease", headers=store.headers() | {"x-ms-lease-action": "release", "x-ms-lease-id": lease}, data=b"", method="PUT")
         lease_released = True
+    except AzureTokenFailure as error:
+        failure = error.stage
     except Exception:
         failure = stage
     finally:
