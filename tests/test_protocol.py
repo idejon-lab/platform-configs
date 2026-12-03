@@ -118,3 +118,13 @@ class WorkflowTests(unittest.TestCase):
         checks = (root / ".github/workflows/checks.yml").read_text()
         self.assertNotIn("id-token: write",checks)
         self.assertNotIn("secrets.",checks)
+
+    def test_backend_smoke_has_separate_opt_in(self):
+        root = Path(__file__).resolve().parents[1]
+        smoke = (root / ".github/workflows/backend-smoke.yml").read_text()
+        plan = (root / ".github/workflows/foundation-plan.yml").read_text()
+        approve = (root / ".github/workflows/foundation-approve.yml").read_text()
+        self.assertIn("vars.PLATFORM_BACKEND_SMOKE_ENABLED == 'true'", smoke)
+        self.assertIn("PLATFORM_DEPLOYMENT_ENABLED: ${{ vars.PLATFORM_BACKEND_SMOKE_ENABLED }}", smoke)
+        self.assertIn("vars.PLATFORM_DEPLOYMENT_ENABLED == 'true'", plan)
+        self.assertIn("vars.PLATFORM_DEPLOYMENT_ENABLED == 'true'", approve)
