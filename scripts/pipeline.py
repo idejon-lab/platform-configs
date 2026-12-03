@@ -110,7 +110,7 @@ def smoke(config):
     store = None
     key = None
     lease = None
-    create_attempted = False
+    created = False
     lease_attempted = False
     lease_released = False
     failure = None
@@ -130,8 +130,8 @@ def smoke(config):
         stage = "storage-oidc"
         azure.token("https://storage.azure.com/.default")
         stage = "blob-create"
-        create_attempted = True
         store.create(key, value)
+        created = True
         stage = "blob-read"
         if store.read(key) != value:
             raise Rejected("backend readback mismatch")
@@ -155,7 +155,7 @@ def smoke(config):
     except Exception:
         failure = stage
     finally:
-        if create_attempted and store is not None and key is not None:
+        if created:
             if lease_attempted and lease is not None and not lease_released:
                 try:
                     request(store.url(key) + "?comp=lease", headers=store.headers() | {"x-ms-lease-action": "release", "x-ms-lease-id": lease}, data=b"", method="PUT")
