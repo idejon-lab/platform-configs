@@ -13,9 +13,12 @@ UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\Z")
 ACCOUNT = re.compile(r"[a-z0-9]{3,24}\Z")
 CONTAINER = re.compile(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\Z")
 OIDC_SUBJECTS = {
-    "approval_writer": "repo:idejon-lab/platform-configs:environment:foundation-approve",
-    "foundation_apply": "repo:idejon-lab/platform-configs:environment:foundation-apply",
     "private_executor": "repo:idejon-lab/platform-execution:ref:refs/heads/main",
+}
+FOUNDATION_ENVIRONMENTS = {
+    "foundation_plan": "foundation-plan",
+    "approval_writer": "foundation-approve",
+    "foundation_apply": "foundation-apply",
 }
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -98,11 +101,11 @@ def oidc_claim_checks(token, identity):
     audience = claims.get("aud")
     audiences = audience if isinstance(audience, list) else [audience]
     expected_subject = OIDC_SUBJECTS.get(identity)
-    if identity == "foundation_plan":
+    if identity in FOUNDATION_ENVIRONMENTS:
         owner = os.environ.get("GITHUB_REPOSITORY_OWNER_ID", "")
         repo = os.environ.get("GITHUB_REPOSITORY_ID", "")
         if re.fullmatch(r"[1-9][0-9]*", owner) and re.fullmatch(r"[1-9][0-9]*", repo):
-            expected_subject = f"repo:idejon-lab@{owner}/platform-configs@{repo}:environment:foundation-plan"
+            expected_subject = f"repo:idejon-lab@{owner}/platform-configs@{repo}:environment:{FOUNDATION_ENVIRONMENTS[identity]}"
     return {
         "token_format": True,
         "issuer": claims.get("iss") == "https://token.actions.githubusercontent.com",
