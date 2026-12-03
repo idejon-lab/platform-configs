@@ -112,7 +112,11 @@ class WorkflowTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         for path in (root / ".github/workflows").glob("*.yml"):
             text = path.read_text()
-            self.assertNotIn("upload-artifact@", text)
+            if path.name == "foundation-plan.yml":
+                self.assertEqual(text.count("upload-artifact@"), 1)
+                self.assertRegex(text, r"(?m)^          path: platform-configs/plan-review\.tar\.gz\.age$")
+            else:
+                self.assertNotIn("upload-artifact@", text)
             self.assertNotIn("pull_request_target:", text)
             self.assertNotIn("runs-on: alz-mgmt-dev", text)
         checks = (root / ".github/workflows/checks.yml").read_text()

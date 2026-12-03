@@ -22,6 +22,7 @@ jobs:
       PLATFORM_DEPLOYMENT_ENABLED: ${{ vars.PLATFORM_DEPLOYMENT_ENABLED }}
       BOOTSTRAP_RECEIPT_JSON: ${{ secrets.BOOTSTRAP_RECEIPT_JSON }}
       FOUNDATION_TFVARS_JSON: ${{ secrets.FOUNDATION_TFVARS_JSON }}
+      PLAN_AGE_RECIPIENT: ${{ vars.PLAN_AGE_RECIPIENT }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -31,7 +32,13 @@ jobs:
         with:
           terraform_version: 1.17.2
           terraform_wrapper: false
+      - name: Install age from Ubuntu
+        run: sudo apt-get update -qq && sudo apt-get install -y age
       - working-directory: platform-configs
         run: python3 scripts/pipeline.py plan
-# Detailed plan binaries, JSON and logs go only to authenticated Azure Blob.
-# Obtain the manifest digest privately for the separate approval dispatch.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: encrypted-plan-review
+          path: platform-configs/plan-review.tar.gz.age
+          retention-days: 1
+          if-no-files-found: error
