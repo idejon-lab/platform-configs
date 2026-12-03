@@ -113,10 +113,13 @@ Outputs: `network` (VNet/subnets), `nva` (VM ID, private/public endpoint), `runn
 (VM ID, private API and existing enrollment identity),
 `seed_vault_private_endpoint_id`. None contains secret values.
 
-Local module sources point to sibling repositories three levels up. This is an
-explicit development exception to tag-pinned modules: no release tags exist yet.
-The workflow's module-lock gate blocks deployment until reviewed commits and
-SemVer tags exist and sources are deliberately switched to those immutable refs.
+During development, local module sources point to sibling repositories three
+levels up. Five source repositories already have `v0.1.0` tags, but the foundation
+requires optional capabilities added later to the VNet and Linux VM modules; those
+current `main` commits remain untagged. `modules.lock.json` is intentionally empty,
+so the workflow fails closed. Before planning, publish reviewed release tags for
+the required source, record each exact tag and commit, then deliberately switch
+these module sources to those immutable refs.
 The Linux VM module gains optional existing UAMIs and identity suppression while
 preserving its legacy default. The VNet module gains optional PE policy control;
 foundation enables NSG and route policies on the PE subnet.
