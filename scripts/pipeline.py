@@ -19,11 +19,11 @@ ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / ".runtime"
 TF = "1.17.2"
 
-def output(status, counts=None):
+def output(status, summary=None):
     # Public output is a fixed allowlist; never interpolate an exception or child output.
     print("status=" + status)
-    if counts is not None:
-        print(json.dumps(counts, sort_keys=True))
+    if summary is not None:
+        print(json.dumps(summary, sort_keys=True))
 
 def child(args, log, *, cwd=ROOT):
     result = subprocess.run(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
@@ -96,23 +96,64 @@ def terraform_init(log):
     child(["terraform", "-chdir=roots/foundation", "init", "-input=false", "-lockfile=readonly", "-backend-config=" + str(RUNTIME / "backend.hcl")], log)
     child(["terraform", "-chdir=roots/foundation", "validate", "-no-color"], log)
 
+class SmokeFailure(Rejected):
+    def __init__(self, stage, cleanup_failed=False):
+        self.stage = stage
+        self.cleanup_failed = cleanup_failed
+        super().__init__("backend smoke failed")
+
 def smoke(config):
-    azure = Azure(config, "foundation_plan")
-    backend = config["backend"]
-    if backend["storage_account_name"] != config["artifact_storage"]["account_name"]:
-        raise Rejected("smoke backend account contract mismatch")
-    store = azure.store(backend["container_name"])
-    key = "smoke/" + str(uuid.uuid4()) + ".json"
-    value = canonical({"schema_version": 1, "purpose": "oidc-backend-smoke"})
-    store.create(key, value)
-    if store.read(key) != value:
-        raise Rejected("backend readback mismatch")
-    headers = store.headers() | {"x-ms-lease-action": "acquire", "x-ms-lease-duration": "15", "x-ms-proposed-lease-id": str(uuid.uuid4())}
-    # Proposed lease UUID is retained locally; token and lease responses never reach logs.
-    request(store.url(key) + "?comp=lease", headers=headers, data=b"", method="PUT")
-    lease = headers["x-ms-proposed-lease-id"]
-    request(store.url(key) + "?comp=lease", headers=store.headers() | {"x-ms-lease-action": "release", "x-ms-lease-id": lease}, data=b"", method="PUT")
-    request(store.url(key), headers=store.headers(), method="DELETE")
+    stage = "identity"
+    store = None
+    key = None
+    lease = None
+    create_attempted = False
+    lease_attempted = False
+    lease_released = False
+    failure = None
+    cleanup_failed = False
+    try:
+        azure = Azure(config, "foundation_plan")
+        backend = config["backend"]
+        stage = "receipt-binding"
+        if backend["storage_account_name"] != config["artifact_storage"]["account_name"]:
+            raise Rejected("smoke backend account contract mismatch")
+        store = azure.store(backend["container_name"])
+        key = "smoke/" + str(uuid.uuid4()) + ".json"
+        value = canonical({"schema_version": 1, "purpose": "oidc-backend-smoke"})
+        stage = "storage-oidc"
+        azure.token("https://storage.azure.com/.default")
+        stage = "blob-create"
+        create_attempted = True
+        store.create(key, value)
+        stage = "blob-read"
+        if store.read(key) != value:
+            raise Rejected("backend readback mismatch")
+        lease = str(uuid.uuid4())
+        stage = "lease-acquire"
+        lease_attempted = True
+        headers = store.headers() | {"x-ms-lease-action": "acquire", "x-ms-lease-duration": "15", "x-ms-proposed-lease-id": lease}
+        request(store.url(key) + "?comp=lease", headers=headers, data=b"", method="PUT")
+        stage = "lease-release"
+        request(store.url(key) + "?comp=lease", headers=store.headers() | {"x-ms-lease-action": "release", "x-ms-lease-id": lease}, data=b"", method="PUT")
+        lease_released = True
+    except Exception:
+        failure = stage
+    finally:
+        if create_attempted and store is not None and key is not None:
+            if lease_attempted and lease is not None and not lease_released:
+                try:
+                    request(store.url(key) + "?comp=lease", headers=store.headers() | {"x-ms-lease-action": "release", "x-ms-lease-id": lease}, data=b"", method="PUT")
+                except Exception:
+                    cleanup_failed = True
+            try:
+                request(store.url(key), headers=store.headers(), method="DELETE")
+            except Exception:
+                cleanup_failed = True
+    if failure:
+        raise SmokeFailure(failure, cleanup_failed) from None
+    if cleanup_failed:
+        raise SmokeFailure("cleanup", True) from None
 
 def plan(config):
     log = RUNTIME / "terraform.log"
@@ -180,11 +221,14 @@ def main():
     parser.add_argument("--attempt")
     parser.add_argument("--plan-sha256")
     args = parser.parse_args()
+    stage = "workflow-context"
     try:
         trusted_context("idejon-lab/platform-configs")
         setup()
         name = "foundation-plan" if args.operation in {"verify-plan", "smoke", "plan"} else "foundation-approve" if args.operation in {"verify-approve", "approve"} else "foundation-apply"
+        stage = "environment-policy"
         verify_environment(name)
+        stage = "receipt-validation"
         config = load_config()
         if args.operation.startswith("verify-"):
             output("verified")
@@ -197,8 +241,14 @@ def main():
             approval(config, args.run_id, args.attempt, args.plan_sha256)
         else:
             apply(config, args.run_id, args.attempt)
+    except SmokeFailure as error:
+        output("rejected", {"stage": error.stage, "cleanup": "failed" if error.cleanup_failed else "ok"})
+        return 1
     except Exception:
-        output("rejected")
+        if args.operation == "smoke":
+            output("rejected", {"stage": stage})
+        else:
+            output("rejected")
         return 1
     return 0
 

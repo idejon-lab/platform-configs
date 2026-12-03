@@ -7,6 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
 from cloud import Azure, BlobStore
 from enrollment_contract import validate_enrollment
 from protocol import Rejected
+from pipeline import SmokeFailure, smoke
 
 class StubAzure:
     config = {'artifact_storage':{'account_name':'fixtureaccount'}}
@@ -82,3 +83,23 @@ class EnrollmentTests(unittest.TestCase):
         tfvars['runner_bootstrap']['bundle_url']=tfvars['runner_bootstrap']['bundle_url'].split('?')[0]
         tfvars['runner_bootstrap']['config_json']=json.dumps(config)
         with self.assertRaises(Rejected): validate_enrollment(tfvars,bootstrap)
+
+class SmokeFailureTests(unittest.TestCase):
+    def test_failure_reports_only_fixed_stage_and_attempts_probe_cleanup(self):
+        class Store:
+            def create(self,key,value): raise Rejected('secret storage detail')
+            def headers(self): return {}
+            def url(self,key): return 'https://storage.invalid/' + key
+        class FakeAzure:
+            def __init__(self,*args): pass
+            def store(self,container): return Store()
+            def token(self,scope): return 'fake-token'
+        config={'backend':{'storage_account_name':'fixtureaccount','container_name':'fixture-state'},
+                'artifact_storage':{'account_name':'fixtureaccount'}}
+        with patch('pipeline.Azure',FakeAzure), patch('pipeline.request') as request:
+            with self.assertRaises(SmokeFailure) as failure:
+                smoke(config)
+        self.assertEqual(failure.exception.stage,'blob-create')
+        self.assertFalse(failure.exception.cleanup_failed)
+        self.assertNotIn('secret storage detail',str(failure.exception))
+        self.assertEqual(request.call_count,1)
