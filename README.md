@@ -6,7 +6,7 @@ The initial `roots/foundation` deployment is designed for GitHub-hosted runners 
 
 ## Current readiness
 
-Authoring and local protocol tests are available. Deployment is disabled by default, module release pins are deliberately unset, and no Azure/GitHub integration has been proved. Terraform 1.17.2 is explicitly pinned after official distribution checksum verification; provider/root validation and cloud acceptance are separate checks. Do not fabricate module tags to unblock a run. See `docs/` and `roots/foundation` for infrastructure contracts from the foundation workstream.
+Authoring and local protocol tests are available. Deployment is disabled by default. `modules.lock.json` now pins the five foundation modules to their existing annotated `v0.1.0` tags and exact peeled commits; each tag was verified against GitHub and its Terraform module source matches the reviewed plan source. No Azure/GitHub OIDC/backend integration has been proved. Terraform 1.17.2 is explicitly pinned after official distribution checksum verification; provider/root validation and cloud acceptance are separate checks. Do not fabricate or move tags to unblock a run. See `docs/` and `roots/foundation` for infrastructure contracts from the foundation workstream.
 
 ## Workflow contract
 
