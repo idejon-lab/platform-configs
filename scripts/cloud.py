@@ -1,4 +1,5 @@
 """Small fail-closed REST adapters. Never print HTTP responses or access tokens."""
+import base64
 import json
 from email.utils import formatdate
 import os
@@ -11,6 +12,12 @@ from protocol import Rejected
 UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\Z")
 ACCOUNT = re.compile(r"[a-z0-9]{3,24}\Z")
 CONTAINER = re.compile(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\Z")
+OIDC_SUBJECTS = {
+    "foundation_plan": "repo:idejon-lab/platform-configs:environment:foundation-plan",
+    "approval_writer": "repo:idejon-lab/platform-configs:environment:foundation-approve",
+    "foundation_apply": "repo:idejon-lab/platform-configs:environment:foundation-apply",
+    "private_executor": "repo:idejon-lab/platform-execution:ref:refs/heads/main",
+}
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
@@ -23,10 +30,11 @@ class RemoteHTTPFailure(Rejected):
         super().__init__("remote HTTP request rejected")
 
 class AzureTokenFailure(Rejected):
-    def __init__(self, stage, status=None, safe_code=None):
+    def __init__(self, stage, status=None, safe_code=None, claims=None):
         self.stage = stage
         self.status = status
         self.safe_code = safe_code
+        self.claims = claims
         super().__init__("Azure OIDC token request rejected")
 
 def request(url, *, headers=None, data=None, method=None):
@@ -82,6 +90,21 @@ def trusted_context(repository):
     if os.environ.get("PLATFORM_DEPLOYMENT_ENABLED") != "true":
         raise Rejected("deployment wiring has not been enabled")
 
+def oidc_claim_checks(token, identity):
+    try:
+        payload = token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    except Exception:
+        return {"token_format": False, "issuer": False, "subject": False, "audience": False}
+    audience = claims.get("aud")
+    audiences = audience if isinstance(audience, list) else [audience]
+    return {
+        "token_format": True,
+        "issuer": claims.get("iss") == "https://token.actions.githubusercontent.com",
+        "subject": claims.get("sub") == OIDC_SUBJECTS.get(identity),
+        "audience": "api://AzureADTokenExchange" in audiences,
+    }
+
 def load_config():
     value = json.loads(os.environ["BOOTSTRAP_RECEIPT_JSON"])
     if value.get("schema_version") != 1 or value.get("project") != "idejon-lab":
@@ -101,6 +124,7 @@ def load_config():
 class Azure:
     def __init__(self, config, identity):
         self.config = config
+        self.identity = identity
         self.client = config["identities"][identity]["client_id"]
         if not UUID.fullmatch(self.client):
             raise Rejected("identity not configured")
@@ -117,14 +141,17 @@ class Azure:
                 raise AzureTokenFailure("github-oidc-token", error.status, error.safe_code) from None
             except Exception:
                 raise AzureTokenFailure("github-oidc-token") from None
+            claims = oidc_claim_checks(oidc, self.identity)
+            if not all(claims.values()):
+                raise AzureTokenFailure("oidc-claims", claims=claims)
             body = urllib.parse.urlencode({"client_id": self.client, "scope": scope, "grant_type": "client_credentials", "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer", "client_assertion": oidc}).encode()
             try:
                 result = json.loads(request("https://login.microsoftonline.com/" + self.config["tenant_id"] + "/oauth2/v2.0/token", data=body, headers={"Content-Type": "application/x-www-form-urlencoded"}))
                 self.tokens[scope] = result["access_token"]
             except RemoteHTTPFailure as error:
-                raise AzureTokenFailure("entra-token-exchange", error.status, error.safe_code) from None
+                raise AzureTokenFailure("entra-token-exchange", error.status, error.safe_code, claims) from None
             except Exception:
-                raise AzureTokenFailure("entra-token-exchange") from None
+                raise AzureTokenFailure("entra-token-exchange", claims=claims) from None
         return self.tokens[scope]
     def store(self, container):
         return BlobStore(self, container)

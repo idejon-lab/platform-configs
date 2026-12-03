@@ -97,11 +97,12 @@ def terraform_init(log):
     child(["terraform", "-chdir=roots/foundation", "validate", "-no-color"], log)
 
 class SmokeFailure(Rejected):
-    def __init__(self, stage, cleanup_failed=False, http_status=None, remote_error_code=None):
+    def __init__(self, stage, cleanup_failed=False, http_status=None, remote_error_code=None, claims=None):
         self.stage = stage
         self.cleanup_failed = cleanup_failed
         self.http_status = http_status
         self.remote_error_code = remote_error_code
+        self.claims = claims
         super().__init__("backend smoke failed")
 
 def smoke(config):
@@ -115,6 +116,7 @@ def smoke(config):
     failure = None
     failure_status = None
     failure_code = None
+    failure_claims = None
     cleanup_failed = False
     try:
         azure = Azure(config, "foundation_plan")
@@ -145,6 +147,7 @@ def smoke(config):
         failure = error.stage
         failure_status = error.status
         failure_code = error.safe_code
+        failure_claims = error.claims
     except RemoteHTTPFailure as error:
         failure = stage
         failure_status = error.status
@@ -163,9 +166,9 @@ def smoke(config):
             except Exception:
                 cleanup_failed = True
     if failure:
-        raise SmokeFailure(failure, cleanup_failed, failure_status, failure_code) from None
+        raise SmokeFailure(failure, cleanup_failed, failure_status, failure_code, failure_claims) from None
     if cleanup_failed:
-        raise SmokeFailure("cleanup", True, failure_status, failure_code) from None
+        raise SmokeFailure("cleanup", True, failure_status, failure_code, failure_claims) from None
 
 def plan(config):
     log = RUNTIME / "terraform.log"
@@ -259,6 +262,8 @@ def main():
             summary["http_status"] = error.http_status
         if error.remote_error_code:
             summary["remote_error_code"] = error.remote_error_code
+        if error.claims is not None:
+            summary["claim_checks"] = error.claims
         output("rejected", summary)
         return 1
     except Exception:
