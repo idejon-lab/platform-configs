@@ -16,17 +16,34 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         raise Rejected("redirects are forbidden")
 
+class RemoteHTTPFailure(Rejected):
+    def __init__(self, status, safe_code=None):
+        self.status = status
+        self.safe_code = safe_code
+        super().__init__("remote HTTP request rejected")
+
 class AzureTokenFailure(Rejected):
-    def __init__(self, stage):
+    def __init__(self, stage, status=None, safe_code=None):
         self.stage = stage
+        self.status = status
+        self.safe_code = safe_code
         super().__init__("Azure OIDC token request rejected")
 
 def request(url, *, headers=None, data=None, method=None):
     try:
         with urllib.request.build_opener(NoRedirect()).open(urllib.request.Request(url, headers=headers or {}, data=data, method=method), timeout=60) as response:
             return response.read()
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        # HTTP errors can contain infrastructure details; intentionally do not forward them.
+    except urllib.error.HTTPError as error:
+        safe_code = None
+        try:
+            response = json.loads(error.read())
+            codes = response.get("error_codes", [])
+            if isinstance(codes, list) and codes and str(codes[0]).isdigit():
+                safe_code = "AADSTS" + str(codes[0])
+        except Exception:
+            pass
+        raise RemoteHTTPFailure(error.code, safe_code) from None
+    except (urllib.error.URLError, TimeoutError, OSError):
         raise Rejected("remote request rejected") from None
 
 def github(path):
@@ -96,12 +113,16 @@ class Azure:
                     raise Rejected("invalid OIDC endpoint")
                 sep = "&" if "?" in endpoint else "?"
                 oidc = json.loads(request(endpoint + sep + urllib.parse.urlencode({"audience": "api://AzureADTokenExchange"}), headers={"Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]}))["value"]
+            except RemoteHTTPFailure as error:
+                raise AzureTokenFailure("github-oidc-token", error.status, error.safe_code) from None
             except Exception:
                 raise AzureTokenFailure("github-oidc-token") from None
             body = urllib.parse.urlencode({"client_id": self.client, "scope": scope, "grant_type": "client_credentials", "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer", "client_assertion": oidc}).encode()
             try:
                 result = json.loads(request("https://login.microsoftonline.com/" + self.config["tenant_id"] + "/oauth2/v2.0/token", data=body, headers={"Content-Type": "application/x-www-form-urlencoded"}))
                 self.tokens[scope] = result["access_token"]
+            except RemoteHTTPFailure as error:
+                raise AzureTokenFailure("entra-token-exchange", error.status, error.safe_code) from None
             except Exception:
                 raise AzureTokenFailure("entra-token-exchange") from None
         return self.tokens[scope]

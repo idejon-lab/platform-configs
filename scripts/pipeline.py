@@ -13,7 +13,7 @@ import sys
 import uuid
 from enrollment_contract import validate_enrollment
 from protocol import Rejected, approve, canonical, consume, digest, plan_counts, run_key, validate_manifest, verify
-from cloud import Azure, AzureTokenFailure, github, load_config, request, trusted_context, verify_environment
+from cloud import Azure, AzureTokenFailure, RemoteHTTPFailure, github, load_config, request, trusted_context, verify_environment
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / ".runtime"
@@ -97,9 +97,11 @@ def terraform_init(log):
     child(["terraform", "-chdir=roots/foundation", "validate", "-no-color"], log)
 
 class SmokeFailure(Rejected):
-    def __init__(self, stage, cleanup_failed=False):
+    def __init__(self, stage, cleanup_failed=False, http_status=None, remote_error_code=None):
         self.stage = stage
         self.cleanup_failed = cleanup_failed
+        self.http_status = http_status
+        self.remote_error_code = remote_error_code
         super().__init__("backend smoke failed")
 
 def smoke(config):
@@ -111,6 +113,8 @@ def smoke(config):
     lease_attempted = False
     lease_released = False
     failure = None
+    failure_status = None
+    failure_code = None
     cleanup_failed = False
     try:
         azure = Azure(config, "foundation_plan")
@@ -139,6 +143,12 @@ def smoke(config):
         lease_released = True
     except AzureTokenFailure as error:
         failure = error.stage
+        failure_status = error.status
+        failure_code = error.safe_code
+    except RemoteHTTPFailure as error:
+        failure = stage
+        failure_status = error.status
+        failure_code = error.safe_code
     except Exception:
         failure = stage
     finally:
@@ -153,9 +163,9 @@ def smoke(config):
             except Exception:
                 cleanup_failed = True
     if failure:
-        raise SmokeFailure(failure, cleanup_failed) from None
+        raise SmokeFailure(failure, cleanup_failed, failure_status, failure_code) from None
     if cleanup_failed:
-        raise SmokeFailure("cleanup", True) from None
+        raise SmokeFailure("cleanup", True, failure_status, failure_code) from None
 
 def plan(config):
     log = RUNTIME / "terraform.log"
@@ -244,7 +254,12 @@ def main():
         else:
             apply(config, args.run_id, args.attempt)
     except SmokeFailure as error:
-        output("rejected", {"stage": error.stage, "cleanup": "failed" if error.cleanup_failed else "ok"})
+        summary = {"stage": error.stage, "cleanup": "failed" if error.cleanup_failed else "ok"}
+        if error.http_status is not None:
+            summary["http_status"] = error.http_status
+        if error.remote_error_code:
+            summary["remote_error_code"] = error.remote_error_code
+        output("rejected", summary)
         return 1
     except Exception:
         if args.operation == "smoke":

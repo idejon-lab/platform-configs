@@ -4,7 +4,7 @@ import sys
 import unittest
 from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
-from cloud import Azure, AzureTokenFailure, BlobStore
+from cloud import Azure, AzureTokenFailure, BlobStore, RemoteHTTPFailure
 from enrollment_contract import validate_enrollment
 from protocol import Rejected
 from pipeline import SmokeFailure, smoke
@@ -50,6 +50,16 @@ class BlobAdapterTests(unittest.TestCase):
                 with self.assertRaises(AzureTokenFailure) as error: azure.token('https://storage.azure.com/.default')
                 self.assertEqual(error.exception.stage,stage)
                 self.assertNotIn('private',str(error.exception))
+
+    def test_oidc_failure_exposes_only_http_status_and_aadsts_code(self):
+        config={'tenant_id':'11111111-1111-1111-1111-111111111111','identities':{'foundation_plan':{'client_id':'33333333-3333-3333-3333-333333333333'}}}
+        azure=Azure(config,'foundation_plan')
+        with patch.dict('os.environ',{'ACTIONS_ID_TOKEN_REQUEST_URL':'https://token.example/oidc','ACTIONS_ID_TOKEN_REQUEST_TOKEN':'fixture'},clear=True), patch('cloud.request',side_effect=[b'{"value":"fixture-oidc-token"}',RemoteHTTPFailure(400,'AADSTS70021')]):
+            with self.assertRaises(AzureTokenFailure) as error: azure.token('https://storage.azure.com/.default')
+        self.assertEqual(error.exception.stage,'entra-token-exchange')
+        self.assertEqual(error.exception.status,400)
+        self.assertEqual(error.exception.safe_code,'AADSTS70021')
+        self.assertNotIn('fixture-oidc-token',str(error.exception))
 
 class EnrollmentTests(unittest.TestCase):
     def fixture(self):
