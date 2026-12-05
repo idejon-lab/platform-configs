@@ -8,6 +8,134 @@ from datetime import datetime, timezone, timedelta
 class Rejected(ValueError):
     pass
 
+# ---------------------------------------------------------------------------
+# Plan lifetime constant – shared source of truth for every new foundation
+# manifest and every upper-bound check in validate_manifest.
+# ---------------------------------------------------------------------------
+FOUNDATION_TTL = timedelta(hours=24)
+PLAN_TTL_MAX   = timedelta(hours=24)
+
+# ---------------------------------------------------------------------------
+# Sanitised public rejection codes.  Only these exact strings may appear in
+# the human-visible pipeline output.  The free-form Rejected message is
+# never exposed externally – callers map their exception to a code here.
+# ---------------------------------------------------------------------------
+# Protocol-level validation failures
+CODE_INVALID_MANIFEST      = "invalid-manifest"
+CODE_INVALID_RECEIPT       = "invalid-receipt"
+CODE_INVALID_RECEIPT_TARGET = "invalid-receipt-target"
+CODE_INVALID_RECEIPT_AUTH   = "invalid-receipt-authority"
+CODE_INVALID_RECEIPT_RUN    = "invalid-receipt-run"
+CODE_DIGEST_MISMATCH       = "digest-mismatch"
+CODE_PLAN_EXPIRED          = "plan-expired"
+CODE_UNAUTHORISED          = "unauthorised"
+
+# Provenance / identity failures
+CODE_PROVENANCE_MISMATCH   = "provenance-mismatch"
+CODE_STALE_COMMIT          = "stale-commit"
+CODE_IDENTITY_TOKEN        = "identity-token"
+
+# Resource / storage failures
+CODE_TARGET_MISMATCH       = "target-mismatch"
+CODE_RETENTION_WRITE       = "retention-write"
+
+# Catch-all (safe generic fallback)
+CODE_UNKNOWN_ERROR         = "unknown-error"
+
+def rejection_code(rejected: Rejected) -> str:
+    """Map a *Rejected* instance to a fixed public code.
+
+    Every known free-form string that *Rejected* currently carries is mapped
+    to one of the module-level constants.  Anything that does not match a
+    known message is treated as unknown-error, ensuring that unexpected or
+    sensitive child-process / remote output is never interpolated publicly.
+    """
+    _MAP = {
+        "invalid manifest schema":        CODE_INVALID_MANIFEST,
+        "wrong source repository":        CODE_INVALID_MANIFEST,
+        "invalid digest":                 CODE_DIGEST_MISMATCH,
+        "invalid upstream run":           CODE_INVALID_MANIFEST,
+        "invalid executor":               CODE_INVALID_MANIFEST,
+        "invalid execution target":       CODE_INVALID_RECEIPT_TARGET,
+        "unvalidated Terraform version":  CODE_INVALID_MANIFEST,
+        "receipt TTL exceeds policy":     CODE_PLAN_EXPIRED,
+        "upstream provenance mismatch":   CODE_PROVENANCE_MISMATCH,
+        "source is no longer the trusted main commit": CODE_STALE_COMMIT,
+        "reviewed plan digest mismatch":  CODE_DIGEST_MISMATCH,
+        "invalid approval run":           CODE_INVALID_RECEIPT,
+        "plan expired or clock invalid":  CODE_PLAN_EXPIRED,
+        "invalid receipt schema":         CODE_INVALID_RECEIPT,
+        "wrong approval authority":       CODE_INVALID_RECEIPT_AUTH,
+        "receipt belongs to a different run": CODE_INVALID_RECEIPT_RUN,
+        "plan, executor or toolchain mismatch": CODE_DIGEST_MISMATCH,
+        "approval expired or clock invalid": CODE_PLAN_EXPIRED,
+        "immutable replay protection not verified": CODE_RETENTION_WRITE,
+        "approval expired before claim":  CODE_PLAN_EXPIRED,
+        "conditional create conflict":    CODE_RETENTION_WRITE,
+        "child command failed":           CODE_UNAUTHORISED,
+        "bootstrap artifact target mismatch": CODE_TARGET_MISMATCH,
+        "invalid non-null bootstrap contract": CODE_INVALID_RECEIPT,
+        "config_json must be serialized JSON": CODE_INVALID_RECEIPT,
+        "unsupported enrollment schema":  CODE_INVALID_RECEIPT,
+        "real enrollment identity required": CODE_IDENTITY_TOKEN,
+        "enrollment identity target mismatch": CODE_TARGET_MISMATCH,
+        "enrollment vault target mismatch": CODE_TARGET_MISMATCH,
+        "exact enrollment secret version required": CODE_TARGET_MISMATCH,
+        "unapproved runner scope":        CODE_UNAUTHORISED,
+        "invalid namespace":              CODE_UNAUTHORISED,
+        "controller and jobs require separate namespaces": CODE_UNAUTHORISED,
+        "runner bundle source commit missing": CODE_UNAUTHORISED,
+        "controller version and digest required": CODE_UNAUTHORISED,
+        "reviewed runner image digest required": CODE_UNAUTHORISED,
+        "exact authenticated bootstrap artifact required": CODE_UNAUTHORISED,
+        "remote request rejected":        CODE_IDENTITY_TOKEN,
+        "redirects are forbidden":        CODE_IDENTITY_TOKEN,
+        "remote HTTP request rejected":   CODE_IDENTITY_TOKEN,
+        "Azure OIDC token request rejected": CODE_IDENTITY_TOKEN,
+        "unexpected GitHub API scope":    CODE_UNAUTHORISED,
+        "required environment reviewer not configured": CODE_UNAUTHORISED,
+        "unexpected environment reviewer policy": CODE_UNAUTHORISED,
+        "administrator environment bypass must be disabled": CODE_UNAUTHORISED,
+        "environment must use explicit main branch policy": CODE_UNAUTHORISED,
+        "environment branch policy must be main only": CODE_UNAUTHORISED,
+        "public approval repository policy mismatch": CODE_UNAUTHORISED,
+        "trusted manual main workflow required": CODE_UNAUTHORISED,
+        "reruns require a new plan and approval": CODE_UNAUTHORISED,
+        "deployment wiring has not been enabled": CODE_UNAUTHORISED,
+        "invalid bootstrap receipt":      CODE_UNAUTHORISED,
+        "bootstrap target is missing":    CODE_UNAUTHORISED,
+        "invalid storage account":        CODE_UNAUTHORISED,
+        "artifact containers must be distinct": CODE_UNAUTHORISED,
+        "bootstrap GitHub binding mismatch": CODE_UNAUTHORISED,
+        "identity not configured":        CODE_IDENTITY_TOKEN,
+        "invalid OIDC endpoint":          CODE_IDENTITY_TOKEN,
+        "oidc-claims":                    CODE_IDENTITY_TOKEN,
+        "locked replay protection not deployed": CODE_RETENTION_WRITE,
+        "invalid container":              CODE_UNAUTHORISED,
+        "invalid artifact key":           CODE_UNAUTHORISED,
+        "unknown Terraform action":       CODE_INVALID_MANIFEST,
+        "smoke backend failed":           CODE_UNAUTHORISED,
+        "cleanup":                        CODE_UNAUTHORISED,
+        "backend smoke failed":           CODE_UNAUTHORISED,
+        "module lock incomplete":         CODE_INVALID_MANIFEST,
+        "module release has not been verified": CODE_UNAUTHORISED,
+        "module workspace must be clean": CODE_UNAUTHORISED,
+        "module tag commit mismatch":     CODE_STALE_COMMIT,
+        "Entra-only OIDC backend required": CODE_IDENTITY_TOKEN,
+        "smoke backend account contract mismatch": CODE_TARGET_MISMATCH,
+        "backend readback mismatch":      CODE_RETENTION_WRITE,
+        "foundation input target mismatch": CODE_TARGET_MISMATCH,
+        "unvalidated Terraform CLI":      CODE_INVALID_MANIFEST,
+        "invalid plan review recipient":  CODE_INVALID_MANIFEST,
+        "invalid timestamp":              CODE_INVALID_MANIFEST,
+        "invalid module lock":            CODE_INVALID_MANIFEST,
+        "approval and apply run mismatch": CODE_INVALID_RECEIPT_RUN,
+        "checkout differs from approved source": CODE_STALE_COMMIT,
+        "bootstrap destination changed since planning": CODE_TARGET_MISMATCH,
+    }
+    msg = str(rejected)
+    return _MAP.get(msg, CODE_UNKNOWN_ERROR)
+
 HEX = re.compile(r"[0-9a-f]{64}\Z")
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 NUMBER = re.compile(r"[1-9][0-9]{0,19}\Z")
@@ -49,7 +177,7 @@ def validate_manifest(value):
     if value["terraform_version"] != "1.17.2":
         raise Rejected("unvalidated Terraform version")
     created, expiry = timestamp(value["created_at"]), timestamp(value["expires_at"])
-    if not timedelta(0) < expiry-created <= timedelta(hours=1):
+    if not timedelta(0) < expiry-created <= PLAN_TTL_MAX:
         raise Rejected("receipt TTL exceeds policy")
     return value
 

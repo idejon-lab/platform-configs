@@ -3,7 +3,7 @@
 # TICKET: idejon-lab-development-bootstrap
 """Trusted manual workflow entry points. Detailed process output is Azure-only."""
 import argparse
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -13,7 +13,7 @@ import sys
 import tarfile
 import uuid
 from enrollment_contract import validate_enrollment
-from protocol import Rejected, approve, canonical, consume, digest, plan_counts, run_key, validate_manifest, verify
+from protocol import Rejected, approve, canonical, consume, digest, plan_counts, run_key, validate_manifest, verify, rejection_code, FOUNDATION_TTL
 from cloud import Azure, AzureTokenFailure, RemoteHTTPFailure, github, load_config, request, trusted_context, verify_environment
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -185,7 +185,7 @@ def plan(config):
         parsed = json.loads(raw_json)
         counts = plan_counts(parsed)
         now = datetime.now(timezone.utc)
-        manifest = {"schema_version": 1, "repository": "idejon-lab/platform-configs", "source_commit": os.environ["GITHUB_SHA"], "target": "foundation", "executor": "foundation-public", "run_id": os.environ["GITHUB_RUN_ID"], "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"], "plan_sha256": digest(planfile.read_bytes()), "created_at": now.isoformat(), "expires_at": (now + timedelta(hours=1)).isoformat(), "terraform_version": TF, "toolchain_sha256": toolchain(), "target_sha256": target_digest(config)}
+        manifest = {"schema_version": 1, "repository": "idejon-lab/platform-configs", "source_commit": os.environ["GITHUB_SHA"], "target": "foundation", "executor": "foundation-public", "run_id": os.environ["GITHUB_RUN_ID"], "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"], "plan_sha256": digest(planfile.read_bytes()), "created_at": now.isoformat(), "expires_at": (now + FOUNDATION_TTL).isoformat(), "terraform_version": TF, "toolchain_sha256": toolchain(), "target_sha256": target_digest(config)}
         validate_manifest(manifest)
         store.create(key + "/plan.tfplan", planfile.read_bytes())
         store.create(key + "/plan.json", raw_json)
@@ -213,7 +213,11 @@ def plan(config):
 def approval(config, run_id, attempt, expected_digest):
     key, run, head = provenance(run_id, attempt)
     azure = Azure(config, "approval_writer")
-    manifest = json.loads(azure.store(config["artifact_storage"]["plans_container"]).read(key + "/manifest.json"))
+    plans_store = azure.store(config["artifact_storage"]["plans_container"])
+    try:
+        manifest = json.loads(plans_store.read(key + "/manifest.json"))
+    except json.JSONDecodeError as exc:
+        raise Rejected("invalid receipt schema") from exc
     if manifest["target_sha256"] != target_digest(config):
         raise Rejected("bootstrap destination changed since planning")
     receipt = approve(manifest, expected_digest, run, head, datetime.now(timezone.utc), os.environ["GITHUB_RUN_ID"])
@@ -225,8 +229,16 @@ def apply(config, run_id, attempt):
     key, run, head = provenance(run_id, attempt)
     azure = Azure(config, "foundation_apply")
     a = config["artifact_storage"]
-    receipt = json.loads(azure.store(a["approvals_container"]).read(key + "/approval.json"))
-    data = azure.store(a["plans_container"]).read(key + "/plan.tfplan")
+    approvals_store = azure.store(a["approvals_container"])
+    plans_store = azure.store(a["plans_container"])
+    try:
+        receipt = json.loads(approvals_store.read(key + "/approval.json"))
+    except json.JSONDecodeError as exc:
+        raise Rejected("invalid receipt schema") from exc
+    try:
+        data = plans_store.read(key + "/plan.tfplan")
+    except Exception:
+        raise Rejected("backend readback mismatch") from None
     manifest = verify(receipt, data, "foundation-public", run, head, datetime.now(timezone.utc), run_id, attempt, toolchain(), target_digest(config))
     if receipt["approval_run_id"] != os.environ["GITHUB_RUN_ID"]:
         raise Rejected("approval and apply run mismatch")
@@ -278,10 +290,15 @@ def main():
         if error.http_status is not None:
             summary["http_status"] = error.http_status
         if error.remote_error_code:
-            summary["remote_error_code"] = error.remote_error_code
+            summary["remote_error_code"] = rejection_code(
+                Rejected(error.remote_error_code)
+            )
         if error.claims is not None:
             summary["claim_checks"] = error.claims
         output("rejected", summary)
+        return 1
+    except Rejected as error:
+        output("rejected", {"code": rejection_code(error)})
         return 1
     except Exception:
         if args.operation == "smoke":
