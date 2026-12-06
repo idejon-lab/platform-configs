@@ -171,11 +171,148 @@ def smoke(config):
     if cleanup_failed:
         raise SmokeFailure("cleanup", True, failure_status, failure_code, failure_claims) from None
 
-def plan(config):
+
+def _age_encrypt(archive_path, recipient, *, cipher_path=None):
+    """Age-encrypt an archive.  Returns True on success.
+
+    Encryption failure is silent \u2013 it never masks the caller's
+    original success/failure.  The encrypted file is only uploaded
+    when encryption succeeds.
+    """
+    if not re.fullmatch(r"age1[a-z0-9]{58}", recipient):
+        return False
+    if cipher_path is None:
+        cipher_path = archive_path.with_name(archive_path.name + ".age")
+    try:
+        child(["age", "-r", recipient, "-o", str(cipher_path), str(archive_path)], RUNTIME / "age.log")
+        return True
+    except Exception:
+        return False
+
+
+def _encrypt_review(archive, cipher_path):
+    """Age-encrypt plan review. Raises Rejected on failure.
+
+    Encryption failure raises a safe Rejected code.  The plan files
+    are already persisted to Azure; encryption failure simply means
+    the encrypted review will not be available for download.
+    """
+    recipient = os.environ.get("PLAN_AGE_RECIPIENT", "")
+    if not re.fullmatch(r"age1[a-z0-9]{58}", recipient):
+        raise Rejected("invalid plan review recipient")
+    try:
+        child(["age", "-r", recipient, "-o", str(cipher_path), str(archive)], RUNTIME / "age.log")
+    except Rejected:
+        raise Rejected("plan review encryption failed") from None
+    return True
+
+
+def _upload_operation_transcript(archive, cipher, manifest, plan_bytes, phase, intent, log):
+    """Create and age-encrypt an operation diagnostic transcript.
+
+    Transcript contains: fixed diagnostic header + log content.
+    Manifest fields (source_commit, plan_sha256) are omitted when
+    manifest is None \u2013 the transcript is created regardless of
+    whether the operation succeeded, but metadata is best-effort.
+
+    Encryption failure is silently ignored; the raw log was already
+    persisted to Azure by the archival step above.
+    """
+    try:
+        lines = [
+            "---",
+            "phase: " + phase,
+            "intent: " + intent,
+            "terraform_version: 1.17.2",
+        ]
+        if manifest is not None:
+            lines.append("plan_sha256: " + digest(plan_bytes))
+            lines.append("source_commit: " + manifest.get("source_commit", ""))
+        lines.append("---")
+        header = ("\n".join(lines) + "\n").encode()
+        import io
+        header_info = tarfile.TarInfo(name="diagnostic.txt")
+        header_info.size = len(header)
+        with tarfile.open(archive, "w") as tar:
+            tar.addfile(header_info, io.BytesIO(header))
+            tar.add(log, arcname=phase + ".log")
+        recipient = os.environ.get("PLAN_AGE_RECIPIENT", "")
+        _age_encrypt(archive, recipient, cipher_path=cipher)
+    except Exception:
+        pass
+
+
+def _upload_apply_transcript(manifest, plan_bytes, intent, log):
+    """Create and age-encrypt apply diagnostic transcript.
+
+    Transcript contains: fixed diagnostic header + apply.log content.
+    Uploaded only when encryption succeeds.  Encryption failure is
+    silently ignored \u2013 original success is already confirmed by
+    ``output("applied")`` before this runs; Azure archival already
+    persisted the raw log in the ``finally`` block above.
+    """
+    _upload_operation_transcript(
+        RUNTIME / "apply-diag.tar",
+        ROOT / "apply-transcript.tar.age",
+        manifest, plan_bytes, "apply", intent, log,
+    )
+
+
+def _upload_plan_diagnostic(manifest, plan_bytes, intent, log):
+    """Create and age-encrypt plan diagnostic transcript.
+
+    Unlike apply transcript (which requires verified manifest),
+    plan diagnostic is best-effort and created on both success
+    and failure.  Metadata fields are omitted when manifest is None.
+    """
+    cipher = ROOT / "plan-transcript.tar.age"
+    _upload_operation_transcript(
+        RUNTIME / "plan-diag.tar",
+        cipher,
+        manifest, plan_bytes, "plan", intent, log,
+    )
+
+
+def _finalizer(store, key, log, manifest, operation="apply"):
+    """Best-effort post-operation archival and diagnostic.
+
+    Azure archival writes the raw transcript regardless of primary
+    success or failure.  Diagnostic encryption is entirely independent
+    and silently ignored.  The finalizer never masks the primary
+    outcome.
+
+    Args:
+        store: Azure blob store for archival.
+        key: Blob key prefix (e.g. "foundation/123/1").
+        log: Path to the operation log file.
+        manifest: Verified manifest dict, or None on early failure.
+        operation: "plan" or "apply" \u2013 selects cipher/key naming.
+    """
+    if log and log.exists():
+        try:
+            archive_key = "archive-" + operation + ".tar"
+            archive = RUNTIME / "archive.tar"
+            with tarfile.open(archive, "w") as tar:
+                tar.add(log, arcname=operation + ".log")
+            store.create(key + "/" + archive_key, archive.read_bytes())
+        except Exception:
+            print("warning: archival failed")
+    if log and log.exists():
+        try:
+            if operation == "apply":
+                _upload_apply_transcript(manifest, b"", "apply", log)
+            else:
+                _upload_plan_diagnostic(manifest, b"", operation, log)
+        except Exception:
+            pass
+
+
+def plan(config, intent):
     log = RUNTIME / "terraform.log"
     azure = Azure(config, "foundation_plan")
     store = azure.store(config["artifact_storage"]["plans_container"])
     key = run_key(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])
+    manifest = None
     try:
         configure(config, "foundation_plan")
         terraform_init(log)
@@ -185,7 +322,7 @@ def plan(config):
         parsed = json.loads(raw_json)
         counts = plan_counts(parsed)
         now = datetime.now(timezone.utc)
-        manifest = {"schema_version": 1, "repository": "idejon-lab/platform-configs", "source_commit": os.environ["GITHUB_SHA"], "target": "foundation", "executor": "foundation-public", "run_id": os.environ["GITHUB_RUN_ID"], "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"], "plan_sha256": digest(planfile.read_bytes()), "created_at": now.isoformat(), "expires_at": (now + FOUNDATION_TTL).isoformat(), "terraform_version": TF, "toolchain_sha256": toolchain(), "target_sha256": target_digest(config)}
+        manifest = {"schema_version": 1, "repository": "idejon-lab/platform-configs", "source_commit": os.environ["GITHUB_SHA"], "target": "foundation", "executor": "foundation-public", "int": digest(intent.encode()), "run_id": os.environ["GITHUB_RUN_ID"], "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"], "plan_sha256": digest(planfile.read_bytes()), "created_at": now.isoformat(), "expires_at": (now + FOUNDATION_TTL).isoformat(), "terraform_version": TF, "toolchain_sha256": toolchain(), "target_sha256": target_digest(config)}
         validate_manifest(manifest)
         store.create(key + "/plan.tfplan", planfile.read_bytes())
         store.create(key + "/plan.json", raw_json)
@@ -198,19 +335,23 @@ def plan(config):
                 path = RUNTIME / name
                 path.write_bytes(content)
                 review.add(path, arcname=name)
-        recipient = os.environ["PLAN_AGE_RECIPIENT"]
-        if not re.fullmatch(r"age1[a-z0-9]{58}", recipient):
-            raise Rejected("invalid plan review recipient")
-        child(["age", "-r", recipient, "-o", str(ROOT / "plan-review.tar.gz.age"), str(archive)], RUNTIME / "age.log")
+        try:
+            _encrypt_review(archive, ROOT / "plan-review.tar.gz.age")
+        except Rejected as review_error:
+            print("warning: " + rejection_code(review_error))
+            raise
         output("planned", counts)
-        for item in parsed.get("resource_changes", []):
-            # type and name are static Terraform source labels. Addresses can include private instance keys.
-            print(json.dumps({"type": item["type"], "label": item["name"], "actions": item["change"]["actions"]}))
     finally:
-        if log.exists():
-            store.create(key + "/terraform.log", log.read_bytes())
+        # Best-effort plan diagnostic \u2013 never masks primary output.
+        try:
+            if manifest is not None and parsed is not None:
+                for item in parsed.get("resource_changes", []):
+                    print(json.dumps({"type": item["type"], "label": item["name"], "actions": item["change"]["actions"]}))
+        except Exception:
+            pass
+        _finalizer(store, key, log, manifest, operation="plan")
 
-def approval(config, run_id, attempt, expected_digest):
+def approval(config, run_id, attempt, expected_digest, expected_path, intent):
     key, run, head = provenance(run_id, attempt)
     azure = Azure(config, "approval_writer")
     plans_store = azure.store(config["artifact_storage"]["plans_container"])
@@ -220,17 +361,18 @@ def approval(config, run_id, attempt, expected_digest):
         raise Rejected("invalid receipt schema") from exc
     if manifest["target_sha256"] != target_digest(config):
         raise Rejected("bootstrap destination changed since planning")
-    receipt = approve(manifest, expected_digest, run, head, datetime.now(timezone.utc), os.environ["GITHUB_RUN_ID"])
+    receipt = approve(manifest, expected_digest, run, head, datetime.now(timezone.utc), os.environ["GITHUB_RUN_ID"], expected_path=expected_path)
     azure.locked_days(config["artifact_storage"]["consumption_container"])
     azure.store(config["artifact_storage"]["approvals_container"]).create(key + "/approval.json", canonical(receipt))
     output("approved")
 
-def apply(config, run_id, attempt):
+def apply(config, run_id, attempt, expected_path, intent):
     key, run, head = provenance(run_id, attempt)
     azure = Azure(config, "foundation_apply")
     a = config["artifact_storage"]
     approvals_store = azure.store(a["approvals_container"])
     plans_store = azure.store(a["plans_container"])
+    manifest = None
     try:
         receipt = json.loads(approvals_store.read(key + "/approval.json"))
     except json.JSONDecodeError as exc:
@@ -239,7 +381,7 @@ def apply(config, run_id, attempt):
         data = plans_store.read(key + "/plan.tfplan")
     except Exception:
         raise Rejected("backend readback mismatch") from None
-    manifest = verify(receipt, data, "foundation-public", run, head, datetime.now(timezone.utc), run_id, attempt, toolchain(), target_digest(config))
+    manifest = verify(receipt, data, "foundation-public", run, head, datetime.now(timezone.utc), run_id, attempt, toolchain(), target_digest(config), expected_path=expected_path, expected_intent=intent)
     if receipt["approval_run_id"] != os.environ["GITHUB_RUN_ID"]:
         raise Rejected("approval and apply run mismatch")
     if manifest["source_commit"] != os.environ["GITHUB_SHA"]:
@@ -255,8 +397,7 @@ def apply(config, run_id, attempt):
         child(["terraform", "-chdir=roots/foundation", "apply", "-input=false", "-no-color", str(planfile)], log)
         output("applied")
     finally:
-        if log.exists():
-            azure.store(a["plans_container"]).create(key + "/apply-" + os.environ["GITHUB_RUN_ID"] + ".log", log.read_bytes())
+        _finalizer(plans_store, key, log, manifest, operation="apply")
 
 def main():
     parser = argparse.ArgumentParser()
@@ -280,11 +421,14 @@ def main():
             smoke(config)
             output("backend-smoke-passed")
         elif args.operation == "plan":
-            plan(config)
+            intent = os.environ.get("PLAN_INTENT", "plan")
+            plan(config, intent)
         elif args.operation == "approve":
-            approval(config, args.run_id, args.attempt, args.plan_sha256)
+            intent = os.environ.get("PLAN_INTENT", "")
+            approval(config, args.run_id, args.attempt, args.plan_sha256, ".github/workflows/foundation.yml", intent)
         else:
-            apply(config, args.run_id, args.attempt)
+            intent = os.environ.get("PLAN_INTENT", "apply")
+            apply(config, args.run_id, args.attempt, ".github/workflows/foundation.yml", intent)
     except SmokeFailure as error:
         summary = {"stage": error.stage, "cleanup": "failed" if error.cleanup_failed else "ok"}
         if error.http_status is not None:

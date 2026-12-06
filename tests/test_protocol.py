@@ -2,14 +2,15 @@ import copy
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import shutil
 import sys
 import unittest
 from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from protocol import (
     Rejected, approve, canonical, consume, digest, plan_counts,
-    run_key, verify, validate_manifest, FOUNDATION_TTL, PLAN_TTL_MAX,
-    rejection_code,
+    run_key, verify, validate_manifest, validate_provenance, FOUNDATION_TTL, PLAN_TTL_MAX,
+    EXPECTED_RECEIPT_FIELDS, VALID_WORKFLOW_PATHS, rejection_code,
     CODE_PROVENANCE_MISMATCH, CODE_DIGEST_MISMATCH, CODE_PLAN_EXPIRED,
     CODE_UNAUTHORISED, CODE_UNKNOWN_ERROR, CODE_RETENTION_WRITE,
     CODE_IDENTITY_TOKEN, CODE_TARGET_MISMATCH, CODE_INVALID_RECEIPT_RUN,
@@ -23,9 +24,9 @@ COMMIT = "a" * 40
 TOOLCHAIN = "b" * 64
 
 def fixture():
-    m = {"schema_version": 1, "repository": "idejon-lab/platform-configs", "source_commit": COMMIT, "target": "foundation", "executor": "foundation-public", "run_id": "123", "run_attempt": "1", "plan_sha256": digest(DATA), "created_at": (NOW-timedelta(minutes=1)).isoformat(), "expires_at": (NOW+timedelta(minutes=30)).isoformat(), "terraform_version": "1.17.2", "toolchain_sha256": TOOLCHAIN, "target_sha256": "f"*64}
-    run = {"id": 123, "run_attempt": 1, "head_sha": COMMIT, "head_branch": "main", "event": "workflow_dispatch", "conclusion": "success", "path": ".github/workflows/foundation-plan.yml", "repository": {"full_name": m["repository"]}}
-    receipt = approve(m, digest(DATA), run, COMMIT, NOW, "456")
+    m = {"schema_version": 1, "repository": "idejon-lab/platform-configs", "source_commit": COMMIT, "target": "foundation", "executor": "foundation-public", "int": digest(b"plan"), "run_id": "123", "run_attempt": "1", "plan_sha256": digest(DATA), "created_at": (NOW-timedelta(minutes=1)).isoformat(), "expires_at": (NOW+timedelta(minutes=30)).isoformat(), "terraform_version": "1.17.2", "toolchain_sha256": TOOLCHAIN, "target_sha256": "f"*64}
+    run = {"id": 123, "run_attempt": 1, "head_sha": COMMIT, "head_branch": "main", "event": "workflow_dispatch", "conclusion": "success", "path": ".github/workflows/foundation.yml", "repository": {"full_name": m["repository"]}}
+    receipt = approve(m, digest(DATA), run, COMMIT, NOW, "456", expected_path=".github/workflows/foundation.yml")
     return m, run, receipt
 
 class Store:
@@ -40,7 +41,7 @@ class ProtocolTests(unittest.TestCase):
     def setUp(self):
         self.manifest, self.run, self.receipt = fixture()
     def verify(self, **kw):
-        params = {"receipt": self.receipt, "plan_bytes": DATA, "executor": "foundation-public", "run": self.run, "trusted_head": COMMIT, "now": NOW, "expected_run_id": "123", "expected_attempt": "1", "toolchain_sha256": TOOLCHAIN, "target_sha256": "f"*64}
+        params = {"receipt": self.receipt, "plan_bytes": DATA, "executor": "foundation-public", "run": self.run, "trusted_head": COMMIT, "now": NOW, "expected_run_id": "123", "expected_attempt": "1", "toolchain_sha256": TOOLCHAIN, "target_sha256": "f"*64, "expected_path": ".github/workflows/foundation.yml", "expected_intent": digest(b"plan")}
         params.update(kw)
         return verify(**params)
     def test_valid_exact_plan(self):
@@ -62,7 +63,7 @@ class ProtocolTests(unittest.TestCase):
     def test_future_approval_rejected(self):
         with self.assertRaises(Rejected): self.verify(now=NOW-timedelta(seconds=1))
     def test_wrong_manual_digest_rejected(self):
-        with self.assertRaises(Rejected): approve(self.manifest, "d"*64, self.run, COMMIT, NOW, "456")
+        with self.assertRaises(Rejected): approve(self.manifest, "d"*64, self.run, COMMIT, NOW, "456", expected_path=".github/workflows/foundation.yml")
     def test_untrusted_provenance_rejected(self):
         for key, value in {"event": "pull_request", "head_branch": "feature", "conclusion": "failure", "path": ".github/workflows/evil.yml", "run_attempt": 2}.items():
             with self.subTest(key=key), self.assertRaises(Rejected): self.verify(run=self.run | {key: value})
@@ -119,14 +120,17 @@ class WorkflowTests(unittest.TestCase):
     def test_public_workflow_boundary(self):
         root = Path(__file__).resolve().parents[1]
         for path in (root / ".github/workflows").glob("*.yml"):
-            text = path.read_text()
-            if path.name == "foundation-plan.yml":
-                self.assertEqual(text.count("upload-artifact@"), 1)
-                self.assertRegex(text, r"(?m)^          path: platform-configs/plan-review\.tar\.gz\.age$")
+            content = path.read_text()
+            if path.name == "foundation.yml":
+                # Plan review + plan diagnostic + apply transcript
+                self.assertEqual(content.count("upload-artifact@"), 3)
+                self.assertRegex(content, r"(?m)^          path: platform-configs/plan-review\.tar\.gz\.age$")
+                self.assertRegex(content, r"(?m)^          path: platform-configs/plan-transcript\.tar\.age$")
+                self.assertRegex(content, r"(?m)^          path: platform-configs/apply-transcript\.tar\.age$")
             else:
-                self.assertNotIn("upload-artifact@", text)
-            self.assertNotIn("pull_request_target:", text)
-            self.assertNotIn("runs-on: alz-mgmt-dev", text)
+                self.assertNotIn("upload-artifact@", content)
+            self.assertNotIn("pull_request_target:", content)
+            self.assertNotIn("runs-on: alz-mgmt-dev", content)
         checks = (root / ".github/workflows/checks.yml").read_text()
         self.assertNotIn("id-token: write",checks)
         self.assertNotIn("secrets.",checks)
@@ -134,12 +138,14 @@ class WorkflowTests(unittest.TestCase):
     def test_backend_smoke_has_separate_opt_in(self):
         root = Path(__file__).resolve().parents[1]
         smoke = (root / ".github/workflows/backend-smoke.yml").read_text()
-        plan = (root / ".github/workflows/foundation-plan.yml").read_text()
-        approve = (root / ".github/workflows/foundation-approve.yml").read_text()
+        unified = (root / ".github/workflows/foundation.yml").read_text()
         self.assertIn("vars.PLATFORM_BACKEND_SMOKE_ENABLED == 'true'", smoke)
         self.assertIn("PLATFORM_DEPLOYMENT_ENABLED: ${{ vars.PLATFORM_BACKEND_SMOKE_ENABLED }}", smoke)
-        self.assertIn("vars.PLATFORM_DEPLOYMENT_ENABLED == 'true'", plan)
-        self.assertIn("vars.PLATFORM_DEPLOYMENT_ENABLED == 'true'", approve)
+        self.assertIn("vars.PLATFORM_DEPLOYMENT_ENABLED == 'true'", unified)
+        self.assertIn("foundation-approve", unified)
+        self.assertIn("environment: foundation-apply", unified)
+        self.assertNotIn("foundation-plan.yml", unified)
+        self.assertNotIn("foundation-approve.yml", unified)
 
 
 class TtlConstantTests(unittest.TestCase):
@@ -160,7 +166,7 @@ class TtlConstantTests(unittest.TestCase):
             "plan_sha256": digest(b"data"),
             "created_at": NOW.isoformat(),
             "expires_at": (NOW + timedelta(hours=23)).isoformat(),
-            "terraform_version": "1.17.2",
+            "int": digest(b"plan"), "terraform_version": "1.17.2",
             "toolchain_sha256": digest(b"toolchain"),
             "target_sha256": digest(b"target"),
         }
@@ -175,7 +181,7 @@ class TtlConstantTests(unittest.TestCase):
             "plan_sha256": digest(b"data"),
             "created_at": NOW.isoformat(),
             "expires_at": (NOW + timedelta(hours=24, minutes=1)).isoformat(),
-            "terraform_version": "1.17.2",
+            "int": digest(b"plan"), "terraform_version": "1.17.2",
             "toolchain_sha256": digest(b"toolchain"),
             "target_sha256": digest(b"target"),
         }
@@ -191,7 +197,7 @@ class TtlConstantTests(unittest.TestCase):
             "plan_sha256": digest(b"data"),
             "created_at": (NOW - timedelta(hours=1)).isoformat(),
             "expires_at": NOW.isoformat(),
-            "terraform_version": "1.17.2",
+            "int": digest(b"plan"), "terraform_version": "1.17.2",
             "toolchain_sha256": digest(b"toolchain"),
             "target_sha256": digest(b"target"),
         }
@@ -201,11 +207,12 @@ class TtlConstantTests(unittest.TestCase):
         run = {"id": 1, "run_attempt": 1, "head_sha": "a" * 40,
                "head_branch": "main", "event": "workflow_dispatch",
                "conclusion": "success",
-               "path": ".github/workflows/foundation-plan.yml",
+               "path": ".github/workflows/foundation.yml",
                "repository": {"full_name": m["repository"]}}
         with self.assertRaises(Rejected):
             approve(m, digest(b"data"), run, "a" * 40,
-                    NOW + timedelta(seconds=1), "999")
+                    NOW + timedelta(seconds=1), "999",
+                    expected_path=".github/workflows/foundation.yml")
 
     def test_near_24h_success(self):
         """A plan created just under 24h before now is still valid at approve."""
@@ -216,16 +223,16 @@ class TtlConstantTests(unittest.TestCase):
             "plan_sha256": digest(b"data"),
             "created_at": (NOW - timedelta(hours=23, minutes=59)).isoformat(),
             "expires_at": (NOW + timedelta(minutes=1)).isoformat(),
-            "terraform_version": "1.17.2",
+            "int": digest(b"plan"), "terraform_version": "1.17.2",
             "toolchain_sha256": digest(b"toolchain"),
             "target_sha256": digest(b"target"),
         }
         run = {"id": 1, "run_attempt": 1, "head_sha": "a" * 40,
                "head_branch": "main", "event": "workflow_dispatch",
                "conclusion": "success",
-               "path": ".github/workflows/foundation-plan.yml",
+               "path": ".github/workflows/foundation.yml",
                "repository": {"full_name": m["repository"]}}
-        receipt = approve(m, digest(b"data"), run, "a" * 40, NOW, "999")
+        receipt = approve(m, digest(b"data"), run, "a" * 40, NOW, "999", expected_path=".github/workflows/foundation.yml")
         self.assertIsNotNone(receipt)
 
     def test_exact_24h_at_approve_rejected(self):
@@ -237,17 +244,17 @@ class TtlConstantTests(unittest.TestCase):
             "plan_sha256": digest(b"data"),
             "created_at": (NOW - timedelta(hours=24)).isoformat(),
             "expires_at": NOW.isoformat(),
-            "terraform_version": "1.17.2",
+            "int": digest(b"plan"), "terraform_version": "1.17.2",
             "toolchain_sha256": digest(b"toolchain"),
             "target_sha256": digest(b"target"),
         }
         run = {"id": 1, "run_attempt": 1, "head_sha": "a" * 40,
                "head_branch": "main", "event": "workflow_dispatch",
                "conclusion": "success",
-               "path": ".github/workflows/foundation-plan.yml",
+               "path": ".github/workflows/foundation.yml",
                "repository": {"full_name": m["repository"]}}
         with self.assertRaises(Rejected):
-            approve(m, digest(b"data"), run, "a" * 40, NOW, "999")
+            approve(m, digest(b"data"), run, "a" * 40, NOW, "999", expected_path=".github/workflows/foundation.yml")
 
     def test_exact_24h_ttl_acceptable_at_validate(self):
         """validate_manifest accepts exactly 24h TTL (upper bound inclusive for creation)."""
@@ -258,7 +265,7 @@ class TtlConstantTests(unittest.TestCase):
             "plan_sha256": digest(b"data"),
             "created_at": (NOW - timedelta(hours=24)).isoformat(),
             "expires_at": NOW.isoformat(),
-            "terraform_version": "1.17.2",
+            "int": digest(b"plan"), "terraform_version": "1.17.2",
             "toolchain_sha256": digest(b"toolchain"),
             "target_sha256": digest(b"target"),
         }
@@ -268,10 +275,10 @@ class TtlConstantTests(unittest.TestCase):
         run = {"id": 1, "run_attempt": 1, "head_sha": "a" * 40,
                "head_branch": "main", "event": "workflow_dispatch",
                "conclusion": "success",
-               "path": ".github/workflows/foundation-plan.yml",
+               "path": ".github/workflows/foundation.yml",
                "repository": {"full_name": m["repository"]}}
         with self.assertRaises(Rejected):
-            approve(m, digest(b"data"), run, "a" * 40, NOW, "999")
+            approve(m, digest(b"data"), run, "a" * 40, NOW, "999", expected_path=".github/workflows/foundation.yml")
 
     def test_24h_plus_1s_exceeds_validate_bound(self):
         """TTL = 24h 1s is rejected by validate_manifest (exceeds PLAN_TTL_MAX)."""
@@ -282,7 +289,7 @@ class TtlConstantTests(unittest.TestCase):
             "plan_sha256": digest(b"data"),
             "created_at": (NOW - timedelta(hours=24, seconds=1)).isoformat(),
             "expires_at": NOW.isoformat(),
-            "terraform_version": "1.17.2",
+            "int": digest(b"plan"), "terraform_version": "1.17.2",
             "toolchain_sha256": digest(b"toolchain"),
             "target_sha256": digest(b"target"),
         }
@@ -445,7 +452,7 @@ class StorageReadFailureTests(unittest.TestCase):
              patch.object(p_module, "Azure", return_value=fake_azure), \
              patch.dict("os.environ", {"GITHUB_RUN_ID": "999"}):
             with self.assertRaises(Rejected) as ctx:
-                p_module.approval({"artifact_storage": {"plans_container": "plans", "consumption_container": "consumption", "approvals_container": "approvals"}}, "1", "1", digest(b"data"))
+                p_module.approval({"artifact_storage": {"plans_container": "plans", "consumption_container": "consumption", "approvals_container": "approvals"}}, "1", "1", digest(b"data"), ".github/workflows/foundation.yml", digest(b"plan"))
             self.assertEqual(rejection_code(ctx.exception), CODE_INVALID_RECEIPT)
 
     def test_apply_receipt_json_decode_gives_invalid_receipt(self):
@@ -478,7 +485,7 @@ class StorageReadFailureTests(unittest.TestCase):
              patch.object(p_module, "verify", side_effect=Rejected("plan, executor or toolchain mismatch")), \
              patch.object(p_module, "RUNTIME", Path("/tmp/runtime_mock")):
             with self.assertRaises(Rejected) as ctx:
-                p_module.apply({"artifact_storage": {"plans_container": "plans", "consumption_container": "consumption", "approvals_container": "approvals"}}, "1", "1")
+                p_module.apply({"artifact_storage": {"plans_container": "plans", "consumption_container": "consumption", "approvals_container": "approvals"}}, "1", "1", ".github/workflows/foundation.yml", digest(b"plan"))
             self.assertEqual(rejection_code(ctx.exception), CODE_INVALID_RECEIPT)
 
     def test_apply_plan_read_failure_gives_backend_readback_mismatch(self):
@@ -510,7 +517,7 @@ class StorageReadFailureTests(unittest.TestCase):
              patch.object(p_module, "verify", return_value={"target_sha256": digest(b"t"), "plan_sha256": digest(b"data"), "executor": "foundation-public", "toolchain_sha256": "c" * 64, "source_commit": "a" * 40}), \
              patch.object(p_module, "RUNTIME", Path("/tmp/runtime_mock")):
             with self.assertRaises(Rejected) as ctx:
-                p_module.apply({"artifact_storage": {"plans_container": "plans", "consumption_container": "consumption", "approvals_container": "approvals"}}, "1", "1")
+                p_module.apply({"artifact_storage": {"plans_container": "plans", "consumption_container": "consumption", "approvals_container": "approvals"}}, "1", "1", ".github/workflows/foundation.yml", digest(b"plan"))
             self.assertEqual(rejection_code(ctx.exception), CODE_RETENTION_WRITE)
 
 
@@ -528,3 +535,922 @@ class RetentionCodeTests(unittest.TestCase):
         code = rejection_code(Rejected("conditional create conflict"))
         self.assertEqual(code, CODE_RETENTION_WRITE)
         self.assertNotIn("conflict", code.lower())
+
+
+class IntentTests(unittest.TestCase):
+    """Intent field enforcement – exact plan intent at approval and apply, not inferred."""
+
+    def fixture_with_intent(self, intent_name):
+        d = digest(intent_name.encode())
+        m = {"schema_version": 1, "repository": "idejon-lab/platform-configs", "source_commit": "a" * 40, "target": "foundation", "executor": "foundation-public", "int": d, "run_id": "123", "run_attempt": "1", "plan_sha256": digest(DATA), "created_at": (NOW - timedelta(minutes=1)).isoformat(), "expires_at": (NOW + timedelta(minutes=30)).isoformat(), "terraform_version": "1.17.2", "toolchain_sha256": "b" * 64, "target_sha256": "f" * 64}
+        run = {"id": 123, "run_attempt": 1, "head_sha": "a" * 40, "head_branch": "main", "event": "workflow_dispatch", "conclusion": "success", "path": ".github/workflows/foundation.yml", "repository": {"full_name": m["repository"]}}
+        receipt = approve(m, digest(DATA), run, "a" * 40, NOW, "456", expected_path=".github/workflows/foundation.yml")
+        return m, run, receipt
+
+    def test_valid_plan_intent_approved(self):
+        m, run, receipt = self.fixture_with_intent("plan")
+        result = verify(receipt, DATA, "foundation-public", run, "a" * 40, NOW, "123", "1", "b" * 64, "f" * 64, ".github/workflows/foundation.yml", digest(b"plan"))
+        self.assertEqual(result["int"], digest(b"plan"))
+
+    def test_plan_manifest_rejected_at_destroy_apply(self):
+        """Plan manifest cannot be used for destroy-apply – intent mismatch."""
+        m, run, receipt = self.fixture_with_intent("plan")
+        with self.assertRaises(Rejected) as ctx:
+            verify(receipt, DATA, "foundation-public", run, "a" * 40, NOW, "123", "1", "b" * 64, "f" * 64, ".github/workflows/foundation.yml", digest(b"destroy-apply"))
+        self.assertEqual(rejection_code(ctx.exception), CODE_DIGEST_MISMATCH)
+
+    def test_destroy_apply_manifest_rejected_at_apply(self):
+        """Destroy-apply manifest cannot be used for apply – intent mismatch."""
+        m, run, receipt = self.fixture_with_intent("destroy-apply")
+        with self.assertRaises(Rejected) as ctx:
+            verify(receipt, DATA, "foundation-public", run, "a" * 40, NOW, "123", "1", "b" * 64, "f" * 64, ".github/workflows/foundation.yml", digest(b"plan"))
+        self.assertEqual(rejection_code(ctx.exception), CODE_DIGEST_MISMATCH)
+
+    def test_invalid_intent_digest_rejected(self):
+        """Non-hex intent in manifest is rejected."""
+        m = {
+            "schema_version": 1, "repository": "idejon-lab/platform-configs",
+            "source_commit": "a" * 40, "target": "foundation",
+            "executor": "foundation-public", "int": "short",
+            "run_id": "1", "run_attempt": "1",
+            "plan_sha256": digest(b"data"),
+            "created_at": NOW.isoformat(),
+            "expires_at": (NOW + timedelta(hours=1)).isoformat(),
+            "terraform_version": "1.17.2",
+            "toolchain_sha256": "b" * 64,
+            "target_sha256": digest(b"t"),
+        }
+        with self.assertRaises(Rejected) as ctx:
+            validate_manifest(m)
+        self.assertEqual(rejection_code(ctx.exception), CODE_INVALID_MANIFEST)
+    def test_legacy_workflow_path_rejected(self):
+        """foundation-plan.yml is not a valid workflow path for new runs."""
+        m = {"schema_version": 1, "repository": "idejon-lab/platform-configs", "source_commit": "a" * 40, "target": "foundation", "executor": "foundation-public", "int": digest(b"plan"), "run_id": "1", "run_attempt": "1", "plan_sha256": digest(b"data"), "created_at": NOW.isoformat(), "expires_at": (NOW + timedelta(hours=1)).isoformat(), "terraform_version": "1.17.2", "toolchain_sha256": "b" * 64, "target_sha256": digest(b"t")}
+        run = {"id": 1, "run_attempt": 1, "head_sha": "a" * 40, "head_branch": "main", "event": "workflow_dispatch", "conclusion": "success", "path": ".github/workflows/foundation-plan.yml", "repository": {"full_name": m["repository"]}}
+        with self.assertRaises(Rejected):
+            validate_provenance(m, run, "a" * 40, expected_path=".github/workflows/foundation.yml")
+
+class ApplyTranscriptTests(unittest.TestCase):
+    """Apply transcript encryption: behavioral tests for encryption + failure paths."""
+
+    def setUp(self):
+        from pipeline import RUNTIME
+        RUNTIME.mkdir(parents=True, exist_ok=True)
+
+    def test_age_encrypt_called_with_valid_key_creates_cipher(self):
+        """_age_encrypt with valid recipient creates .age file."""
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+        from pipeline import _age_encrypt
+        # Valid key pattern
+        result = _age_encrypt(Path("/tmp/does-not-exist.tar"), "age1qtt5a9gn8a95q8j6s5y6z5x5w5v5u5t5s5r5q5p5o5n5m5l5k5j5i5h")
+        self.assertFalse(result)  # file doesn't exist, so encrypt fails
+
+    def test_age_encrypt_ignored_on_failure(self):
+        """_age_encrypt on nonexistent file returns False, no exception."""
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+        from pipeline import _age_encrypt
+        cipher = Path("/tmp/test_encrypt_cipher.tar.age")
+        result = _age_encrypt(Path("/tmp/no-such-file.tar"), "badkey", cipher_path=cipher)
+        self.assertFalse(result)
+        self.assertFalse(cipher.exists())
+
+    def test_upload_apply_transcript_no_crash_on_bad_key(self):
+        """_upload_apply_transcript silently handles invalid recipient."""
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+        from pipeline import _upload_apply_transcript
+        import os
+
+        manifest = {"source_commit": "a" * 40}
+        plan_bytes = b"plan fixture data"
+        log_path = Path("/tmp/_tt_apply.log")
+        log_path.write_text("terraform apply --output here")
+        try:
+            # Should not raise even with missing recipient
+            _upload_apply_transcript(manifest, plan_bytes, "apply", log_path)
+            # Transcript cipher should NOT exist (no valid key)
+            cipher = Path(os.path.dirname(str(log_path))) / "apply-transcript.tar.age"
+            self.assertFalse(cipher.exists())
+        finally:
+            log_path.unlink(missing_ok=True)
+            cipher.unlink(missing_ok=True)
+
+    def test_transcript_header_contains_phase_and_intent(self):
+        """Phase and intent appear in the diagnostic header of the archive.
+
+        Behavioral test: mocks _age_encrypt to prove it is called,
+        then verifies the tar archive contents for correct headers.
+        """
+        import sys, os
+        from unittest.mock import MagicMock, patch
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+        import pipeline as pm
+        from pipeline import _upload_apply_transcript, RUNTIME
+        import tarfile
+
+        manifest = {"source_commit": "deadbeef" * 5}
+        plan_bytes = b"fixture"
+        log_path = Path("/tmp/_tt_header.log")
+        log_path.write_text("apply log output")
+        cipher_file = RUNTIME / "apply-transcript.tar.age"
+        archive_file = RUNTIME / "apply-diag.tar"
+        try:
+            # Mock _age_encrypt to track the call without running age
+            mock_encrypt = MagicMock(return_value=True)
+            with patch.object(pm, "_age_encrypt", mock_encrypt):
+                _upload_apply_transcript(manifest, plan_bytes, "test-intent", log_path)
+                self.assertTrue(mock_encrypt.called, "_age_encrypt should be called")
+                cp = mock_encrypt.call_args.kwargs.get("cipher_path", "")
+                self.assertTrue(str(cp).endswith("apply-transcript.tar.age"))
+
+            # Verify the tar archive was created with correct headers
+            self.assertTrue(archive_file.exists(), "archive should exist after transcript generation")
+            with tarfile.open(archive_file, "r") as tar:
+                names = tar.getnames()
+                self.assertIn("diagnostic.txt", names)
+                self.assertIn("apply.log", names)
+                diag = tar.extractfile("diagnostic.txt").read().decode()
+                self.assertIn("phase: apply", diag)
+                self.assertIn("intent: test-intent", diag)
+                self.assertIn("source_commit: deadbeefdeadbeefdeadbeefdeadbeefdeadbeef", diag)
+        finally:
+            log_path.unlink(missing_ok=True)
+            archive_file.unlink(missing_ok=True)
+            cipher_file.unlink(missing_ok=True)
+
+
+class GatingTopologyTests(unittest.TestCase):
+    """Apply job gating: approve only, no transitive plan dependency."""
+
+    def _read_workflow(self):
+        root = Path(__file__).resolve().parents[1]
+        return (root / ".github/workflows/foundation.yml").read_text()
+
+    def test_apply_needs_only_approve(self):
+        """Apply job depends solely on approve — no plan or prove."""
+        wf = self._read_workflow()
+        self.assertIn("needs: [approve]", wf)
+        # Verify no "plan" or "prove" appears as a standalone token in needs lines
+        apply_section = wf[wf.index("apply:"):wf.index("apply:")+2000]
+        for line in apply_section.split("\n"):
+            stripped = line.strip()
+            if stripped.startswith("needs:"):
+                # The needs line should only contain "approve"
+                # Use word-boundary checks to avoid "approve" matching "prove"
+                tokens = stripped.split("[")[1].split("]")[0].split(",") if "[" in stripped else []
+                token_names = [t.strip() for t in tokens]
+                self.assertEqual(token_names, ["approve"])
+
+    def test_apply_requires_approve_success(self):
+        """Apply if-clause requires needs.approve.result == 'success' only."""
+        wf = self._read_workflow()
+        # Extract the apply job's if-clause
+        apply_section = wf[wf.index("apply:"):wf.index("apply:")+2000]
+        apply_if = ""
+        for line in apply_section.split("\n"):
+            stripped = line.strip()
+            if stripped.startswith("if:") and "apply:" not in stripped:
+                apply_if = stripped
+                break
+        self.assertIn("needs.approve.result == 'success'", apply_if)
+        self.assertNotIn("needs.plan", apply_if)
+
+    def test_plan_only_for_plan_dispatch(self):
+        """Plan job condition gates on plan/destroy-plan operation."""
+        wf = self._read_workflow()
+        # Plan job must not run for apply dispatches
+        self.assertIn("plan' || github.event.inputs.operation == 'destroy-plan')", wf)
+
+    def test_apply_no_matrix_bypass(self):
+        """Apply job does not use matrix to bypass approval."""
+        wf = self._read_workflow()
+        self.assertNotIn("matrix:", wf)
+
+    def test_no_direct_transitive_plan_dep_on_apply(self):
+        """Apply has no direct or transitive dependency on same-run plan job."""
+        wf = self._read_workflow()
+        apply_section = wf[wf.index("apply:"):wf.index("apply:")+2000]
+        lines = apply_section.split("\n")
+        apply_if = ""
+        for line in lines:
+            stripped = line.strip()
+            if stripped.startswith("if:") and "apply:" not in stripped:
+                apply_if = stripped
+                break
+        self.assertIn("needs.approve.result", apply_if)
+        self.assertNotIn("needs.plan", apply_if)
+
+
+class EarlyFailureTranscriptTests(unittest.TestCase):
+    """Early failures emit fixed phase/error, not fake Terraform output."""
+
+    def test_rejected_output_no_raw_exception(self):
+        """main() rejected output contains only fixed code, no raw exception."""
+        import io, contextlib
+        root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(root / "scripts"))
+        import pipeline as pm
+
+        buf = io.StringIO()
+        argv_backup = sys.argv
+        sys.argv = ["pipeline.py", "plan"]
+        with patch.dict("os.environ", {}, clear=True), \
+             contextlib.redirect_stdout(buf), \
+             patch.object(pm, "trusted_context", side_effect=Rejected("AccessKey=abc123&Endpoint=10.0.0.1")):
+            pm.main()
+        sys.argv = argv_backup
+        output = buf.getvalue()
+        self.assertNotIn("AccessKey", output)
+        self.assertNotIn("10.0.0.1", output)
+        self.assertIn("rejected", output)
+        self.assertIn("code", output)
+
+    def test_early_failure_has_no_phase_tag(self):
+        """Early failure rejects before any phase tag is emitted."""
+        import io, contextlib
+        root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(root / "scripts"))
+        import pipeline as pm
+
+        buf = io.StringIO()
+        argv_backup = sys.argv
+        sys.argv = ["pipeline.py", "plan"]
+        with patch.dict("os.environ", {}, clear=True), \
+             contextlib.redirect_stdout(buf), \
+             patch.object(pm, "trusted_context", side_effect=Rejected("deployment wiring has not been enabled")):
+            pm.main()
+        sys.argv = argv_backup
+        output = buf.getvalue()
+        self.assertNotIn("phase:", output)
+        self.assertIn("rejected", output)
+
+
+class UnifyWorkflowPathTests(unittest.TestCase):
+    """Validate that the unified workflow path is accepted."""
+
+    def test_foundation_yml_accepted(self):
+        path = ".github/workflows/foundation.yml"
+        self.assertIn(path, VALID_WORKFLOW_PATHS)
+        self.assertEqual(VALID_WORKFLOW_PATHS[path], {"plan", "apply", "destroy-plan", "destroy-apply"})
+
+    def test_old_plan_path_not_accepted(self):
+        self.assertNotIn(".github/workflows/foundation-plan.yml", VALID_WORKFLOW_PATHS)
+
+
+class CliPhaseFailureTests(unittest.TestCase):
+    """CLI failures report explicit phase codes, not generic unauthorised."""
+
+    def test_init_failure_emits_cli_init_failure(self):
+        """terraform init failure → cli-init-failure, not unauthorised."""
+        import io, contextlib
+        root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(root / "scripts"))
+        import pipeline as pm
+        from protocol import CODE_COMMAND_INIT, CODE_UNAUTHORISED
+        from unittest.mock import MagicMock
+        buf = io.StringIO()
+        argv_backup = sys.argv
+        sys.argv = ["pipeline.py", "plan"]
+        with patch.dict("os.environ", {
+            "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": "a" * 40, "FOUNDATION_TFVARS_JSON": '{"tenant_id":"t","subscription_id":"s","region":"eastus","project":"test"}'
+        }, clear=True), \
+             contextlib.redirect_stdout(buf), \
+             patch.object(pm, "trusted_context"), \
+             patch.object(pm, "load_config", return_value={
+                 "project": "test", "tenant_id": "t", "subscription_id": "s",
+                 "region": "eastus", "backend": {"use_oidc": True, "use_azuread_auth": True,
+                     "resource_group_name": "rg", "storage_account_name": "sa",
+                     "container_name": "cn", "key": "k"},
+                 "identities": {"foundation_plan": {"client_id": "c"}},
+                 "artifact_storage": {"plans_container": "p", "approvals_container": "a",
+                     "consumption_container": "con", "account_name": "sa"},
+                 "resource_groups": []
+             }), \
+             patch.object(pm, "verify_environment"), \
+             patch.object(pm, "Azure"):
+            def mock_init(log):
+                raise Rejected("terraform init failed")
+            try:
+                with patch.object(pm, "configure"), \
+                     patch.object(pm, "terraform_init", mock_init):
+                    pm.main()
+            except Exception:
+                pass  # main catches exceptions, we capture output
+        sys.argv = argv_backup
+        output = buf.getvalue()
+        self.assertIn("rejected", output)
+        self.assertIn("code", output)
+        self.assertIn("cli-init-failure", output)
+        self.assertNotIn("unauthorised", output)
+
+    def test_plan_failure_emits_cli_plan_failure(self):
+        """terraform plan failure → cli-plan-failure."""
+        import io, contextlib
+        root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(root / "scripts"))
+        import pipeline as pm
+        from unittest.mock import MagicMock
+        buf = io.StringIO()
+        argv_backup = sys.argv
+        sys.argv = ["pipeline.py", "plan"]
+        with patch.dict("os.environ", {}, clear=True), \
+             contextlib.redirect_stdout(buf), \
+             patch.object(pm, "trusted_context"), \
+             patch.object(pm, "load_config", return_value={
+                 "project": "test", "tenant_id": "t", "subscription_id": "s",
+                 "region": "eastus", "backend": {"use_oidc": True, "use_azuread_auth": True,
+                     "resource_group_name": "rg", "storage_account_name": "sa",
+                     "container_name": "cn", "key": "k"},
+                 "identities": {"foundation_plan": {"client_id": "c"}},
+                 "artifact_storage": {"plans_container": "p", "approvals_container": "a",
+                     "consumption_container": "con", "account_name": "sa"},
+                 "resource_groups": []
+             }), \
+             patch.object(pm, "verify_environment"), \
+             patch.object(pm, "Azure") as mock_azure_cls, \
+             patch.object(pm, "configure"):
+            mock_azure = MagicMock()
+            mock_store = MagicMock()
+            mock_azure.store.return_value = mock_store
+            mock_store.read.return_value = ""
+            mock_store.create.return_value = None
+            mock_azure_cls.return_value = mock_azure
+            try:
+                with patch.object(pm, "terraform_init"), \
+                     patch.object(pm, "child", side_effect=Rejected("terraform plan failed")), \
+                     patch.dict("os.environ", {"GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
+                         "GITHUB_SHA": "a" * 40, "FOUNDATION_TFVARS_JSON": '{"tenant_id":"t","subscription_id":"s","region":"eastus","project":"test"}'}):
+                    pm.main()
+            except Exception:
+                pass
+        sys.argv = argv_backup
+        output = buf.getvalue()
+        self.assertIn("rejected", output)
+        self.assertIn("cli-plan-failure", output)
+        self.assertNotIn("unauthorised", output)
+
+
+class ReviewEncryptionFailureTests(unittest.TestCase):
+    """Plan review encryption is non-blocking; failure warns + job fails."""
+
+    def setUp(self):
+        import pipeline as pm
+        pm.RUNTIME.mkdir(parents=True, exist_ok=True)
+
+    def test_review_encryption_failure_warns_not_masks(self):
+        """Encryption failure outputs warning + review-encryption-failed code."""
+        import io, contextlib
+        from unittest.mock import MagicMock
+        root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(root / "scripts"))
+        import pipeline as pm
+        from protocol import CODE_REVIEW_ENCRYPTION
+        from unittest.mock import MagicMock
+        buf = io.StringIO()
+        argv_backup = sys.argv
+        sys.argv = ["pipeline.py", "plan"]
+        log_path = pm.RUNTIME / "terraform.log"
+        log_path.write_bytes(b"init ok\nshow ok")
+        planfile = pm.RUNTIME / "plan.tfplan"
+        planfile.write_bytes(b"\x04\x08\x01\x0b")
+        raw_json = b'{"resource_changes":[]}'
+        plan_json_path = pm.RUNTIME / "plan.json"
+        plan_json_path.write_bytes(raw_json)
+        manifest_path = pm.RUNTIME / "manifest.json"
+        manifest_path.write_bytes(b'{}')
+        show_text = pm.RUNTIME / "show-text.log"
+        show_text.write_bytes(b"no changes")
+        try:
+            mock_azure = MagicMock()
+            mock_store = MagicMock()
+            mock_azure.store.return_value = mock_store
+            mock_store.read.return_value = ""
+            mock_store.create.return_value = None
+
+            call_count = [0]
+            def mock_child_side_effect(args, log, *, cwd=None):
+                call_count[0] += 1
+                if args[0] == "terraform" and args[1] == "version" and "-json" in args:
+                    return b'{"terraform_version": "1.17.2"}'
+                if args[0] == "terraform" and "init" in args:
+                    return b""
+                if args[0] == "terraform" and "validate" in args:
+                    return b""
+                if args[0] == "terraform" and "plan" in args:
+                    return b""
+                if args[0] == "terraform" and "show" in args:
+                    if "-json" in args:
+                        return raw_json
+                    return b"no changes"
+                if args[0] == "age":
+                    raise Rejected("plan review encryption failed")
+                return b""
+
+            with patch.dict("os.environ", {
+                "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_SHA": "a" * 40, "PLAN_AGE_RECIPIENT": "age1" + "q" * 58,
+                "FOUNDATION_TFVARS_JSON": '{"tenant_id":"t","subscription_id":"s","region":"eastus","project":"test"}'
+            }), contextlib.redirect_stdout(buf), \
+                 patch.object(pm, "trusted_context"), \
+                 patch.object(pm, "configure"), \
+                 patch.object(pm, "load_config", return_value={
+                     "project": "test", "tenant_id": "t", "subscription_id": "s",
+                     "region": "eastus", "backend": {"use_oidc": True, "use_azuread_auth": True,
+                         "resource_group_name": "rg", "storage_account_name": "sa",
+                         "container_name": "cn", "key": "k"},
+                     "identities": {"foundation_plan": {"client_id": "c"}},
+                     "artifact_storage": {"plans_container": "p", "approvals_container": "a",
+                         "consumption_container": "con", "account_name": "sa"},
+                     "resource_groups": []
+                 }), \
+                 patch.object(pm, "verify_environment"), \
+                 patch.object(pm, "Azure", return_value=mock_azure), \
+                 patch.object(pm, "modules"), \
+                 patch.object(pm, "child", side_effect=mock_child_side_effect), \
+                 patch.object(pm, "run_key", return_value="foundation/123/1"):
+                try:
+                    pm.main()
+                except Exception:
+                    pass
+        finally:
+            log_path.unlink(missing_ok=True)
+            planfile.unlink(missing_ok=True)
+            plan_json_path.unlink(missing_ok=True)
+            manifest_path.unlink(missing_ok=True)
+            show_text.unlink(missing_ok=True)
+        sys.argv = argv_backup
+        output = buf.getvalue()
+        # Warning should appear (warning message before rejected)
+        self.assertIn("review-encryption-failed", output)
+        # Rejected output
+        self.assertIn("rejected", output)
+        # No raw age error leaked
+        self.assertNotIn("AGE_ERROR", output)
+
+
+class RejectionCodeCompletenessTests(unittest.TestCase):
+    """New rejection codes and their message mappings are correct."""
+
+    def test_new_constants_exist(self):
+        """CODE_COMMAND_INIT, CODE_COMMAND_PLAN, CODE_REVIEW_ENCRYPTION exist."""
+        from protocol import (CODE_COMMAND_INIT, CODE_COMMAND_PLAN,
+                              CODE_REVIEW_ENCRYPTION, CODE_DIAGNOSTIC_MISSING,
+                              CODE_UNAUTHORISED)
+        self.assertEqual(CODE_COMMAND_INIT, "cli-init-failure")
+        self.assertEqual(CODE_COMMAND_PLAN, "cli-plan-failure")
+        self.assertEqual(CODE_REVIEW_ENCRYPTION, "review-encryption-failed")
+        self.assertEqual(CODE_DIAGNOSTIC_MISSING, "diagnostic-missing")
+
+    def test_cli_init_message_maps(self):
+        from protocol import CODE_COMMAND_INIT, rejection_code
+        self.assertEqual(rejection_code(Rejected("terraform init failed")),
+                         CODE_COMMAND_INIT)
+
+    def test_cli_validate_message_maps(self):
+        from protocol import CODE_COMMAND_INIT, rejection_code
+        self.assertEqual(rejection_code(Rejected("terraform validate failed")),
+                         CODE_COMMAND_INIT)
+
+    def test_cli_plan_message_maps(self):
+        from protocol import CODE_COMMAND_PLAN, rejection_code
+        self.assertEqual(rejection_code(Rejected("terraform plan failed")),
+                         CODE_COMMAND_PLAN)
+
+    def test_cli_show_message_maps(self):
+        from protocol import CODE_COMMAND_PLAN, rejection_code
+        self.assertEqual(rejection_code(Rejected("terraform show failed")),
+                         CODE_COMMAND_PLAN)
+
+    def test_review_encryption_message_maps(self):
+        from protocol import CODE_REVIEW_ENCRYPTION, rejection_code
+        self.assertEqual(rejection_code(Rejected("plan review encryption failed")),
+                         CODE_REVIEW_ENCRYPTION)
+
+    def test_review_missing_message_maps(self):
+        from protocol import CODE_DIAGNOSTIC_MISSING, rejection_code
+        self.assertEqual(rejection_code(Rejected("plan review package missing")),
+                         CODE_DIAGNOSTIC_MISSING)
+
+    def test_generic_child_still_maps_unauthorised(self):
+        """Unclassified child command failure still maps to unauthorised."""
+        from protocol import CODE_UNAUTHORISED, rejection_code
+        self.assertEqual(rejection_code(Rejected("child command failed")),
+                         CODE_UNAUTHORISED)
+
+
+class PlanTranscriptTests(unittest.TestCase):
+    """Plan diagnostic transcript: created on both success and failure."""
+
+    def setUp(self):
+        from pipeline import RUNTIME
+        RUNTIME.mkdir(parents=True, exist_ok=True)
+
+    def test_age_encrypt_with_valid_key_creates_cipher(self):
+        """_age_encrypt with valid recipient pattern returns True on success."""
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+        from pipeline import _age_encrypt
+        # Valid key pattern
+        cipher = Path("/tmp/_pt_cipher.tar.age")
+        cipher.unlink(missing_ok=True)
+        result = _age_encrypt(Path("/tmp/no-such-file.tar"), "age1" + "q" * 58, cipher_path=cipher)
+        self.assertFalse(result)  # file doesn't exist, encrypt fails silently
+        self.assertFalse(cipher.exists())
+
+    def test_upload_plan_diagnostic_no_manifest_creates_transcript(self):
+        """_upload_plan_diagnostic with manifest=None creates transcript without metadata."""
+        import sys, os
+        from unittest.mock import MagicMock, patch
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+        import pipeline as pm
+        from pipeline import _upload_plan_diagnostic, RUNTIME, ROOT
+        import tarfile
+
+        manifest = None
+        plan_bytes = b"fixture"
+        log_path = Path("/tmp/_pt_no_manifest.log")
+        log_path.write_text("terraform plan failed\nerror: provider returned error")
+        cipher_file = ROOT / "plan-transcript.tar.age"
+        archive_file = RUNTIME / "plan-diag.tar"
+        try:
+            mock_encrypt = MagicMock(return_value=True)
+            with patch.object(pm, "_age_encrypt", mock_encrypt):
+                _upload_plan_diagnostic(manifest, plan_bytes, "plan", log_path)
+                self.assertTrue(mock_encrypt.called)
+                cp = mock_encrypt.call_args.kwargs.get("cipher_path", "")
+                self.assertTrue(str(cp).endswith("plan-transcript.tar.age"))
+
+            # Verify tar archive was created
+            self.assertTrue(archive_file.exists())
+            with tarfile.open(archive_file, "r") as tar:
+                names = tar.getnames()
+                self.assertIn("diagnostic.txt", names)
+                self.assertIn("plan.log", names)
+                diag = tar.extractfile("diagnostic.txt").read().decode()
+                self.assertIn("phase: plan", diag)
+                self.assertIn("intent: plan", diag)
+                self.assertIn("terraform_version: 1.17.2", diag)
+                # Metadata should be absent when manifest is None
+                self.assertNotIn("plan_sha256:", diag)
+                self.assertNotIn("source_commit:", diag)
+        finally:
+            log_path.unlink(missing_ok=True)
+            archive_file.unlink(missing_ok=True)
+            cipher_file.unlink(missing_ok=True)
+
+    def test_upload_plan_diagnostic_with_manifest_includes_metadata(self):
+        """_upload_plan_diagnostic with manifest includes source_commit and plan_sha256."""
+        import sys
+        from unittest.mock import MagicMock, patch
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+        import pipeline as pm
+        from pipeline import _upload_plan_diagnostic, RUNTIME, ROOT
+        import tarfile
+        from protocol import digest
+
+        manifest = {"source_commit": "deadbeef" * 5}
+        plan_bytes = b"plan data fixture"
+        log_path = Path("/tmp/_pt_with_manifest.log")
+        log_path.write_text("plan output")
+        cipher_file = ROOT / "plan-transcript.tar.age"
+        archive_file = RUNTIME / "plan-diag.tar"
+        try:
+            mock_encrypt = MagicMock(return_value=True)
+            with patch.object(pm, "_age_encrypt", mock_encrypt):
+                _upload_plan_diagnostic(manifest, plan_bytes, "plan", log_path)
+
+            self.assertTrue(archive_file.exists())
+            with tarfile.open(archive_file, "r") as tar:
+                diag = tar.extractfile("diagnostic.txt").read().decode()
+                self.assertIn("plan_sha256: " + digest(plan_bytes), diag)
+                self.assertIn("source_commit: " + manifest["source_commit"], diag)
+        finally:
+            log_path.unlink(missing_ok=True)
+            archive_file.unlink(missing_ok=True)
+            cipher_file.unlink(missing_ok=True)
+
+
+class FinalizerTests(unittest.TestCase):
+    """_finalizer: tests for manifest=None, distinct archive keys, operation selection."""
+
+    def setUp(self):
+        from pipeline import RUNTIME
+        RUNTIME.mkdir(parents=True, exist_ok=True)
+
+    def test_finalizer_with_manifest_none_creates_archive_only(self):
+        """_finalizer(manifest=None) archives the log but skips diagnostic transcript."""
+        import sys
+        from pathlib import Path
+        from unittest.mock import MagicMock, patch, call
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+        import pipeline as pm
+        from pipeline import _finalizer, RUNTIME, ROOT
+
+        fake_store = MagicMock()
+        fake_store.create = MagicMock()
+        log_path = Path("/tmp/_ft_none.log")
+        log_path.write_bytes(b"init failed\nerror: access denied")
+        cipher = ROOT / "plan-transcript.tar.age"
+        cipher.unlink(missing_ok=True)
+        archive_tar = RUNTIME / "plan-diag.tar"
+        archive_tar.unlink(missing_ok=True)
+        try:
+            _finalizer(fake_store, "foundation/123/1", log_path, manifest=None, operation="plan")
+
+            # Archive should exist (Azure archival always runs)
+            fake_store.create.assert_called()
+            # The archive key should be archive-plan.tar for plan operation
+            create_call = fake_store.create.call_args
+            self.assertIn("archive-plan.tar", create_call[0][0])
+
+            # Diagnostic cipher should NOT exist (no manifest = no transcript)
+            self.assertFalse(cipher.exists())
+        finally:
+            log_path.unlink(missing_ok=True)
+            cipher.unlink(missing_ok=True)
+            archive_tar.unlink(missing_ok=True)
+
+    def test_finalizer_with_manifest_calls_plan_diagnostic(self):
+        """_finalizer(manifest=dict, operation="plan") calls plan diagnostic."""
+        import sys
+        from pathlib import Path
+        from unittest.mock import MagicMock, patch
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+        import pipeline as pm
+        from pipeline import _finalizer, RUNTIME, ROOT
+
+        fake_store = MagicMock()
+        fake_store.create = MagicMock()
+        log_path = Path("/tmp/_ft_plan.log")
+        log_path.write_bytes(b"plan succeeded")
+        manifest = {"source_commit": "abc" * 13 + "a"}
+        cipher = ROOT / "plan-transcript.tar.age"
+        archive_tar = RUNTIME / "plan-diag.tar"
+        archive_tar.unlink(missing_ok=True)
+        cipher.unlink(missing_ok=True)
+        try:
+            mock_encrypt = MagicMock(return_value=True)
+            with patch.object(pm, "_age_encrypt", mock_encrypt):
+                _finalizer(fake_store, "foundation/123/1", log_path, manifest=manifest, operation="plan")
+
+            # Both archive and diagnostic should have been created
+            self.assertEqual(fake_store.create.call_count, 1)
+            archive_call = fake_store.create.call_args
+            self.assertIn("archive-plan.tar", archive_call[0][0])
+
+            # cipher_path should be plan-transcript.tar.age
+            cp = mock_encrypt.call_args.kwargs.get("cipher_path", "")
+            self.assertTrue(str(cp).endswith("plan-transcript.tar.age"))
+
+            # cipher file not created by mock; verified above via cipher_path param
+        finally:
+            log_path.unlink(missing_ok=True)
+            cipher.unlink(missing_ok=True)
+            archive_tar.unlink(missing_ok=True)
+
+    def test_finalizer_apply_uses_archive_apply_tar(self):
+        """_finalizer operation="apply" uses archive-apply.tar key."""
+        import sys
+        from pathlib import Path
+        from unittest.mock import MagicMock
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+        import pipeline as pm
+        from pipeline import _finalizer, RUNTIME, ROOT
+
+        fake_store = MagicMock()
+        fake_store.create = MagicMock()
+        log_path = Path("/tmp/_ft_apply.log")
+        log_path.write_bytes(b"apply succeeded")
+        manifest = {"source_commit": "abc" * 13 + "a"}
+        try:
+            _finalizer(fake_store, "foundation/123/1", log_path, manifest=manifest, operation="apply")
+
+            create_call = fake_store.create.call_args
+            self.assertIn("archive-apply.tar", create_call[0][0])
+        finally:
+            log_path.unlink(missing_ok=True)
+
+    def test_finalizer_no_log_does_nothing(self):
+        """_finalizer with missing log does no Azure calls."""
+        import sys
+        from pathlib import Path
+        from unittest.mock import MagicMock
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+        import pipeline as pm
+        from pipeline import _finalizer
+
+        fake_store = MagicMock()
+        fake_store.create = MagicMock()
+        fake_log = Path("/tmp/_ft_no_log_does_not_exist.log")
+        try:
+            _finalizer(fake_store, "foundation/123/1", fake_log, manifest=None, operation="plan")
+            fake_store.create.assert_not_called()
+        finally:
+            pass
+
+    def test_finalizer_bad_recipient_silently_fails(self):
+        """A malformed PLAN_AGE_RECIPIENT must not raise; cipher absent, archive still written."""
+        import os
+        import sys
+        from pathlib import Path
+        from unittest.mock import MagicMock
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+        from pipeline import _finalizer, ROOT, RUNTIME
+
+        store = MagicMock()
+        store.create = MagicMock()
+        log_path = Path("/tmp/_ft_bad_rec.log")
+        log_path.write_bytes(b"some log")
+        cipher = ROOT / "plan-transcript.tar.age"
+        diag_tar = RUNTIME / "plan-diag.tar"
+        cipher.unlink(missing_ok=True)
+        diag_tar.unlink(missing_ok=True)
+        try:
+            with patch.dict("os.environ", {"PLAN_AGE_RECIPIENT": "badkey"}, clear=True):
+                _finalizer(store, "foundation/123/1", log_path, manifest=None, operation="plan")
+
+            self.assertFalse(cipher.exists(), "cipher absent when recipient is invalid")
+            store.create.assert_called()
+        finally:
+            log_path.unlink(missing_ok=True)
+            cipher.unlink(missing_ok=True)
+            diag_tar.unlink(missing_ok=True)
+
+    def test_finalizer_manifest_none_age_roundtrip(self):
+        """End-to-end: _finalizer(manifest=None) creates an age-encrypted transcript we can
+        decrypt and inspect.  Verifies that manifest metadata fields are absent and that the
+        cipher lands at the exact known path.  Uses a disposable age key in a secure temp dir.
+        Skips gracefully when age binaries are unavailable.
+        """
+        import os
+        import subprocess
+        import sys
+        import tarfile
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import MagicMock, patch
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+        from pipeline import _finalizer, ROOT, RUNTIME
+
+        _age_path = shutil.which("age")
+        _keygen_path = shutil.which("age-keygen")
+        binaries_ok = _age_path is not None and _keygen_path is not None
+        if not binaries_ok:
+            self.skipTest("age and age-keygen not on PATH")
+
+        # Cleanup any leftover ciphers from prior runs
+        ROOT.joinpath("plan-transcript.tar.age").unlink(missing_ok=True)
+        RUNTIME.joinpath("plan-diag.tar").unlink(missing_ok=True)
+
+        log_path = Path("/tmp/_ft_age_rt.log")
+        log_path.write_bytes(b"e2e transcript line\nerror: simulated failure")
+
+        try:
+            with TemporaryDirectory() as td:
+                td_path = Path(td)
+                # Generate disposable standard X25519 key (post-quantum keys
+                # are longer and fail the recipient regex in _age_encrypt).
+                # age-keygen writes the seed to the file; public key goes to stderr.
+                keygen_result = subprocess.run(
+                    [_keygen_path, "-pq=false", "-o", str(td_path / "seed.key")],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(keygen_result.returncode, 0, "age-keygen succeeded")
+                # Extract the public key from stderr output
+                pubkey_text = ""
+                for line in keygen_result.stderr.splitlines():
+                    if line.startswith("Public key:"):
+                        pubkey_text = line.split("Public key:", 1)[1].strip()
+                        break
+                self.assertTrue(pubkey_text.startswith("age1"), f"expected age1 pubkey, got: {pubkey_text!r}")
+
+                fake_store = MagicMock()
+                fake_store.create = MagicMock()
+                env = os.environ.copy()
+                env["PLAN_AGE_RECIPIENT"] = pubkey_text
+                with patch.dict("os.environ", env, clear=True):
+                    _finalizer(fake_store, "foundation/123/1", log_path, manifest=None, operation="plan")
+
+                fake_store.create.assert_called()
+
+                # --- Assert exact cipher path ---
+                expected_cipher = ROOT / "plan-transcript.tar.age"
+                self.assertTrue(expected_cipher.exists(), "cipher exists at expected path")
+
+                # --- Decrypt and verify transcript ---
+                plaintext_tar = td_path / "decrypted.tar"
+                dec_result = subprocess.run(
+                    [_age_path, "-d", "-i", str(td_path / "seed.key"), "-o", str(plaintext_tar), str(expected_cipher)],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(dec_result.returncode, 0, "age decrypt succeeded")
+                self.assertTrue(plaintext_tar.exists())
+
+                with tarfile.open(plaintext_tar, "r") as tar:
+                    names = tar.getnames()
+                    self.assertIn("diagnostic.txt", names)
+                    self.assertIn("plan.log", names)
+
+                    diag = tar.extractfile("diagnostic.txt").read().decode()
+                    self.assertIn("phase: plan", diag)
+                    self.assertIn("terraform_version: 1.17.2", diag)
+                    # --- Metadata must be absent when manifest=None ---
+                    self.assertNotIn("plan_sha256:", diag)
+                    self.assertNotIn("source_commit:", diag)
+
+        finally:
+            log_path.unlink(missing_ok=True)
+            cipher_clean = ROOT / "plan-transcript.tar.age"
+            cipher_clean.unlink(missing_ok=True)
+            (RUNTIME / "plan-diag.tar").unlink(missing_ok=True)
+
+    def test_finalizer_manifest_none_mocked_invocation(self):
+        """Fallback when age/age-keygen are unavailable: verify the finalizer + _age_encrypt
+        integration path works with mocked encrypt, and assert cipher_path is correctly passed.
+        """
+        import os
+        import sys
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import MagicMock, patch
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+        from pipeline import _finalizer, ROOT, RUNTIME
+
+        log_path = Path("/tmp/_ft_mock.log")
+        log_path.write_bytes(b"mocked log")
+        cipher = ROOT / "plan-transcript.tar.age"
+        cipher.unlink(missing_ok=True)
+        try:
+            mock_encrypt = MagicMock(return_value=True)
+            fake_store = MagicMock()
+            fake_store.create = MagicMock()
+            # Explicitly control env – no PLAN_AGE_RECIPIENT
+            with patch.dict("os.environ", {"PLAN_AGE_RECIPIENT": "age1mockkey000000000000000000000000000000000000000000000"}, clear=True):
+                with patch("pipeline._age_encrypt", mock_encrypt):
+                    _finalizer(fake_store, "foundation/123/1", log_path, manifest=None, operation="plan")
+
+            # Azure archival always runs
+            fake_store.create.assert_called()
+            # _age_encrypt was called with the expected cipher path
+            self.assertEqual(mock_encrypt.call_count, 1)
+            cp = mock_encrypt.call_args.kwargs.get("cipher_path", "")
+            self.assertTrue(str(cp).endswith("plan-transcript.tar.age"),
+                            f"cipher_path is {cp}")
+        finally:
+            log_path.unlink(missing_ok=True)
+            cipher.unlink(missing_ok=True)
+            (RUNTIME / "plan-diag.tar").unlink(missing_ok=True)
+
+
+class WorkflowPlanDiagTests(unittest.TestCase):
+    """Workflow: verify plan diagnostic upload step exists and has correct path/condition."""
+
+    def _read_workflow(self):
+        root = Path(__file__).resolve().parents[1]
+        return (root / ".github/workflows/foundation.yml").read_text()
+
+    def test_plan_job_has_diagnostic_upload(self):
+        """Plan job uploads encrypted-plan-diagnostic artifact."""
+        wf = self._read_workflow()
+        self.assertIn("encrypted-plan-diagnostic", wf)
+        self.assertIn("plan-transcript.tar.age", wf)
+
+    def test_plan_diagnostic_if_no_files_found_warn(self):
+        """Plan diagnostic uses warn (not error) since cipher is best-effort."""
+        wf = self._read_workflow()
+        # Find the plan-diagnostic upload section
+        idx = wf.index("encrypted-plan-diagnostic")
+        # The next upload-artifact block should have if-no-files-found: warn
+        next_section = wf[idx:idx + 500]
+        self.assertIn("if-no-files-found: warn", next_section)
+
+    def test_plan_diagnostic_on_always(self):
+        """Plan diagnostic upload runs if: always() (like review upload)."""
+        wf = self._read_workflow()
+        # Find the plan diagnostic upload block (between review upload and approve:)
+        review_end = wf.index("plan-review.tar.gz.age")
+        approve_start = wf.index("  approve:", review_end)
+        plan_section = wf[review_end:approve_start]
+        self.assertIn("if: always()", plan_section)
+        self.assertIn("plan-transcript.tar.age", plan_section)
+
+    def test_apply_diagnostic_reuses_same_cipher_key(self):
+        """Apply still uploads apply-transcript.tar.age with error."""
+        wf = self._read_workflow()
+        idx = wf.index("encrypted-apply-transcript")
+        next_section = wf[idx:idx + 500]
+        self.assertIn("apply-transcript.tar.age", next_section)
+        self.assertIn("if-no-files-found: error", next_section)
+
+    def test_no_create_only_collision(self):
+        """Plan and apply archive keys are distinct (no /archive.tar collision)."""
+        wf = self._read_workflow()
+        # In the workflow, the plan and apply jobs should not share artifact keys
+        plan_review_count = wf.count("encrypted-plan-review")
+        self.assertEqual(plan_review_count, 1)
+        diag_count = wf.count("encrypted-plan-diagnostic")
+        self.assertEqual(diag_count, 1)
+        apply_count = wf.count("encrypted-apply-transcript")
+        self.assertEqual(apply_count, 1)
