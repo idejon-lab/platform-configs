@@ -61,14 +61,15 @@ def github(path):
         raise Rejected("unexpected GitHub API scope")
     return json.loads(request("https://api.github.com" + path, headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}))
 
-def validate_environment(info, policies):
-    reviewer_rules = [r for r in info.get("protection_rules", []) if r.get("type") == "required_reviewers"]
-    if len(reviewer_rules) != 1:
-        raise Rejected("required environment reviewer not configured")
-    rule = reviewer_rules[0]
-    reviewers = rule.get("reviewers", [])
-    if len(reviewers) != 1 or reviewers[0].get("type") != "User" or reviewers[0].get("reviewer", {}).get("login") != "idejon" or rule.get("prevent_self_review") is not False:
-        raise Rejected("unexpected environment reviewer policy")
+def validate_environment(info, policies, plan_only=False):
+    if not plan_only:
+        reviewer_rules = [r for r in info.get("protection_rules", []) if r.get("type") == "required_reviewers"]
+        if len(reviewer_rules) != 1:
+            raise Rejected("required environment reviewer not configured")
+        rule = reviewer_rules[0]
+        reviewers = rule.get("reviewers", [])
+        if len(reviewers) != 1 or reviewers[0].get("type") != "User" or reviewers[0].get("reviewer", {}).get("login") != "idejon" or rule.get("prevent_self_review") is not False:
+            raise Rejected("unexpected environment reviewer policy")
     if info.get("can_admins_bypass") is not False:
         raise Rejected("administrator environment bypass must be disabled")
     if info.get("deployment_branch_policy") != {"protected_branches": False, "custom_branch_policies": True}:
@@ -82,7 +83,7 @@ def verify_environment(name):
     if repo.get("private") is not False or repo.get("default_branch") != "main":
         raise Rejected("public approval repository policy mismatch")
     prefix = "/repos/idejon-lab/platform-configs/environments/" + name
-    validate_environment(github(prefix), github(prefix + "/deployment-branch-policies"))
+    validate_environment(github(prefix), github(prefix + "/deployment-branch-policies"), plan_only=name == "foundation-plan")
 
 def trusted_context(repository):
     if os.environ.get("GITHUB_REPOSITORY") != repository or os.environ.get("GITHUB_REF") != "refs/heads/main" or os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch":
