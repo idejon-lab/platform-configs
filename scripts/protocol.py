@@ -15,6 +15,13 @@ class Rejected(ValueError):
 FOUNDATION_TTL = timedelta(hours=24)
 PLAN_TTL_MAX   = timedelta(hours=24)
 
+# Authorised workflow paths and their permitted intents – keeps protocol
+# independent of repository layout while ensuring only the unified workflow
+# is accepted for new runs.
+VALID_WORKFLOW_PATHS = {
+    ".github/workflows/foundation.yml": {"plan", "apply", "destroy-plan", "destroy-apply"},
+}
+
 # ---------------------------------------------------------------------------
 # Sanitised public rejection codes.  Only these exact strings may appear in
 # the human-visible pipeline output.  The free-form Rejected message is
@@ -29,6 +36,14 @@ CODE_INVALID_RECEIPT_RUN    = "invalid-receipt-run"
 CODE_DIGEST_MISMATCH       = "digest-mismatch"
 CODE_PLAN_EXPIRED          = "plan-expired"
 CODE_UNAUTHORISED          = "unauthorised"
+
+# CLI command phase failures (explicit, not generic unauthorised)
+CODE_COMMAND_INIT = "cli-init-failure"
+CODE_COMMAND_PLAN = "cli-plan-failure"
+
+# Review / diagnostic failures
+CODE_REVIEW_ENCRYPTION = "review-encryption-failed"
+CODE_DIAGNOSTIC_MISSING = "diagnostic-missing"
 
 # Provenance / identity failures
 CODE_PROVENANCE_MISMATCH   = "provenance-mismatch"
@@ -72,6 +87,12 @@ def rejection_code(rejected: Rejected) -> str:
         "immutable replay protection not verified": CODE_RETENTION_WRITE,
         "approval expired before claim":  CODE_PLAN_EXPIRED,
         "conditional create conflict":    CODE_RETENTION_WRITE,
+        "terraform init failed":          CODE_COMMAND_INIT,
+        "terraform validate failed":      CODE_COMMAND_INIT,
+        "terraform plan failed":          CODE_COMMAND_PLAN,
+        "terraform show failed":          CODE_COMMAND_PLAN,
+        "plan review encryption failed":  CODE_REVIEW_ENCRYPTION,
+        "plan review package missing":    CODE_DIAGNOSTIC_MISSING,
         "child command failed":           CODE_UNAUTHORISED,
         "bootstrap artifact target mismatch": CODE_TARGET_MISMATCH,
         "invalid non-null bootstrap contract": CODE_INVALID_RECEIPT,
@@ -127,6 +148,7 @@ def rejection_code(rejected: Rejected) -> str:
         "foundation input target mismatch": CODE_TARGET_MISMATCH,
         "unvalidated Terraform CLI":      CODE_INVALID_MANIFEST,
         "invalid plan review recipient":  CODE_INVALID_MANIFEST,
+        "invalid intent digest":          CODE_INVALID_MANIFEST,
         "invalid timestamp":              CODE_INVALID_MANIFEST,
         "invalid module lock":            CODE_INVALID_MANIFEST,
         "approval and apply run mismatch": CODE_INVALID_RECEIPT_RUN,
@@ -162,7 +184,7 @@ def run_key(run_id, attempt):
     return f"foundation/{run_id}/{attempt}"
 
 def validate_manifest(value):
-    fields = {"schema_version", "repository", "source_commit", "target", "executor", "run_id", "run_attempt", "plan_sha256", "created_at", "expires_at", "terraform_version", "toolchain_sha256", "target_sha256"}
+    fields = {"schema_version", "repository", "source_commit", "target", "executor", "int", "run_id", "run_attempt", "plan_sha256", "created_at", "expires_at", "terraform_version", "toolchain_sha256", "target_sha256"}
     if set(value) != fields or value["schema_version"] != 1:
         raise Rejected("invalid manifest schema")
     if value["repository"] != "idejon-lab/platform-configs":
@@ -174,6 +196,8 @@ def validate_manifest(value):
         raise Rejected("invalid executor")
     if (value["target"], value["executor"]) not in {("foundation", "foundation-public"), ("environment", "environment-private")}:
         raise Rejected("invalid execution target")
+    if not HEX.fullmatch(value["int"]):
+        raise Rejected("invalid intent digest")
     if value["terraform_version"] != "1.17.2":
         raise Rejected("unvalidated Terraform version")
     created, expiry = timestamp(value["created_at"]), timestamp(value["expires_at"])
@@ -181,16 +205,21 @@ def validate_manifest(value):
         raise Rejected("receipt TTL exceeds policy")
     return value
 
-def validate_provenance(manifest, run, trusted_head):
+INVALID_WORKFLOW = ".github/workflows/foundation-plan.yml"
+
+def validate_provenance(manifest, run, trusted_head, *, expected_path):
     validate_manifest(manifest)
-    expected = {"id": int(manifest["run_id"]), "run_attempt": int(manifest["run_attempt"]), "head_sha": manifest["source_commit"], "head_branch": "main", "event": "workflow_dispatch", "conclusion": "success", "path": ".github/workflows/foundation-plan.yml"}
+    # Reject legacy workflow paths to force migration to unified workflow
+    if run.get("path", "") == INVALID_WORKFLOW:
+        raise Rejected("wrong source repository")
+    expected = {"id": int(manifest["run_id"]), "run_attempt": int(manifest["run_attempt"]), "head_sha": manifest["source_commit"], "head_branch": "main", "event": "workflow_dispatch", "conclusion": "success", "path": expected_path}
     if any(run.get(k) != v for k, v in expected.items()):
         raise Rejected("upstream provenance mismatch")
     if run.get("repository", {}).get("full_name") != manifest["repository"] or trusted_head != manifest["source_commit"]:
         raise Rejected("source is no longer the trusted main commit")
 
-def approve(manifest, expected_digest, run, trusted_head, now, approval_run_id):
-    validate_provenance(manifest, run, trusted_head)
+def approve(manifest, expected_digest, run, trusted_head, now, approval_run_id, *, expected_path):
+    validate_provenance(manifest, run, trusted_head, expected_path=expected_path)
     if not HEX.fullmatch(expected_digest) or expected_digest != manifest["plan_sha256"]:
         raise Rejected("reviewed plan digest mismatch")
     if not NUMBER.fullmatch(str(approval_run_id)):
@@ -199,16 +228,18 @@ def approve(manifest, expected_digest, run, trusted_head, now, approval_run_id):
         raise Rejected("plan expired or clock invalid")
     return {"schema_version": 1, "manifest": manifest, "approved_at": now.isoformat(), "approval_repository": "idejon-lab/platform-configs", "approval_environment": "foundation-approve", "approval_run_id": str(approval_run_id)}
 
-def verify(receipt, plan_bytes, executor, run, trusted_head, now, expected_run_id, expected_attempt, toolchain_sha256, target_sha256):
-    if set(receipt) != {"schema_version", "manifest", "approved_at", "approval_repository", "approval_environment", "approval_run_id"} or receipt["schema_version"] != 1:
+EXPECTED_RECEIPT_FIELDS = {"schema_version", "manifest", "approved_at", "approval_repository", "approval_environment", "approval_run_id"}
+
+def verify(receipt, plan_bytes, executor, run, trusted_head, now, expected_run_id, expected_attempt, toolchain_sha256, target_sha256, expected_path, expected_intent):
+    if set(receipt) != EXPECTED_RECEIPT_FIELDS or receipt["schema_version"] != 1:
         raise Rejected("invalid receipt schema")
     if receipt["approval_repository"] != "idejon-lab/platform-configs" or receipt["approval_environment"] != "foundation-approve":
         raise Rejected("wrong approval authority")
     m = validate_manifest(receipt["manifest"])
-    validate_provenance(m, run, trusted_head)
+    validate_provenance(m, run, trusted_head, expected_path=expected_path)
     if (str(m["run_id"]), str(m["run_attempt"])) != (str(expected_run_id), str(expected_attempt)):
         raise Rejected("receipt belongs to a different run")
-    if m["executor"] != executor or digest(plan_bytes) != m["plan_sha256"] or m["toolchain_sha256"] != toolchain_sha256 or m["target_sha256"] != target_sha256:
+    if m["executor"] != executor or digest(plan_bytes) != m["plan_sha256"] or m["toolchain_sha256"] != toolchain_sha256 or m["target_sha256"] != target_sha256 or m["int"] != expected_intent:
         raise Rejected("plan, executor or toolchain mismatch")
     if not timestamp(m["created_at"]) <= timestamp(receipt["approved_at"]) <= now < timestamp(m["expires_at"]):
         raise Rejected("approval expired or clock invalid")

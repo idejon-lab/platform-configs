@@ -5,7 +5,7 @@ import sys
 import unittest
 from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
-from cloud import Azure, AzureTokenFailure, BlobStore, RemoteHTTPFailure
+from cloud import Azure, AzureTokenFailure, BlobStore, RemoteHTTPFailure, FOUNDATION_ENVIRONMENTS
 from enrollment_contract import validate_enrollment
 from protocol import Rejected
 from pipeline import SmokeFailure, smoke
@@ -137,3 +137,15 @@ class SmokeFailureTests(unittest.TestCase):
         self.assertFalse(failure.exception.cleanup_failed)
         self.assertNotIn('secret storage detail',str(failure.exception))
         request.assert_not_called()
+
+
+class IdentityTests(unittest.TestCase):
+    def test_all_foundation_identities_present(self):
+        self.assertIn("foundation_plan", FOUNDATION_ENVIRONMENTS)
+        self.assertIn("approval_writer", FOUNDATION_ENVIRONMENTS)
+        self.assertIn("foundation_apply", FOUNDATION_ENVIRONMENTS)
+
+    def test_identity_to_environment_mapping(self):
+        self.assertEqual(FOUNDATION_ENVIRONMENTS["foundation_plan"], "foundation-plan")
+        self.assertEqual(FOUNDATION_ENVIRONMENTS["approval_writer"], "foundation-approve")
+        self.assertEqual(FOUNDATION_ENVIRONMENTS["foundation_apply"], "foundation-apply")
