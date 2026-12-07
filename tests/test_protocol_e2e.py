@@ -80,10 +80,7 @@ class EndToEndRoutingAndIntentTests(unittest.TestCase):
         mock_azure.store.side_effect = store_side_effect
         mock_azure.locked_days.return_value = 7
 
-        sys.argv = ["pipeline.py", "destroy-apply",
-                     "--plan-run-id", "123",
-                     "--plan-run-attempt", "1",
-                     "--plan-sha256", self._digest(b"plan-data")]
+        sys.argv = ["pipeline.py", "destroy-apply"]
         buf = io.StringIO()
         with patch.dict("os.environ", {
             "GITHUB_RUN_ID": "456", "GITHUB_SHA": "a" * 40,
@@ -105,7 +102,7 @@ class EndToEndRoutingAndIntentTests(unittest.TestCase):
              }), \
              patch.object(pm, "verify_environment"), \
              patch.object(pm, "Azure", return_value=mock_azure), \
-             patch.object(pm, "provenance", return_value=("foundation/123/1", self._make_run(), "a" * 40)):
+             patch.object(pm, "provenance", return_value=("foundation/456/1", self._make_run(), "a" * 40)):
             try:
                 pm.main()
             except Exception:
@@ -203,10 +200,7 @@ class EndToEndRoutingAndIntentTests(unittest.TestCase):
             return mock_plan_store
         mock_azure.store.side_effect = store_side_effect
         mock_azure.locked_days.return_value = 7
-        sys.argv = ["pipeline.py", "destroy-apply",
-                     "--plan-run-id", "123",
-                     "--plan-run-attempt", "1",
-                     "--plan-sha256", self._digest(b"plan-data")]
+        sys.argv = ["pipeline.py", "destroy-apply"]
         with patch.dict("os.environ", {"GITHUB_RUN_ID": "456", "GITHUB_SHA": "a" * 40,
                                         "PLAN_INTENT": self._digest("destroy-plan")}, clear=True), \
              contextlib.redirect_stdout(buf), \
@@ -225,7 +219,7 @@ class EndToEndRoutingAndIntentTests(unittest.TestCase):
                  "resource_groups": []
              }), \
              patch.object(pm, "Azure", return_value=mock_azure), \
-             patch.object(pm, "provenance", return_value=("foundation/123/1", mock_run, "a" * 40)):
+             patch.object(pm, "provenance", return_value=("foundation/456/1", mock_run, "a" * 40)):
             code = pm.main()
         self.assertEqual(code, 1)
         output = buf.getvalue()
@@ -238,7 +232,6 @@ class EndToEndRoutingAndIntentTests(unittest.TestCase):
         import io, contextlib, json
         from unittest.mock import patch, MagicMock, call as mock_call
         import pipeline as pm
-        import hashlib
 
         plan_manifest = self._make_manifest("plan")
         mock_receipt = {
@@ -262,11 +255,8 @@ class EndToEndRoutingAndIntentTests(unittest.TestCase):
             return mock_plan_store
         mock_azure.store.side_effect = store_side_effect
         mock_azure.locked_days.return_value = 7
-        sys.argv = ["pipeline.py", "destroy-apply",
-                     "--plan-run-id", "123",
-                     "--plan-run-attempt", "1",
-                     "--plan-sha256", self._digest(b"plan-data")]
-        with patch.dict("os.environ", {"GITHUB_RUN_ID": "456", "GITHUB_SHA": "a" * 40,
+        sys.argv = ["pipeline.py", "destroy-apply"]
+        with patch.dict("os.environ", {"GITHUB_RUN_ID": "456", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": "a" * 40,
                                         "PLAN_INTENT": self._digest("destroy-plan")}, clear=True), \
              contextlib.redirect_stdout(io.StringIO()), \
              patch.object(pm, "trusted_context"), \
@@ -284,7 +274,10 @@ class EndToEndRoutingAndIntentTests(unittest.TestCase):
                  "resource_groups": []
              }), \
              patch.object(pm, "Azure", return_value=mock_azure), \
-             patch.object(pm, "provenance", return_value=("foundation/123/1", mock_run, "a" * 40)), \
+             patch.object(pm, "provenance", return_value=("foundation/456/1", mock_run, "a" * 40)), \
+             patch.object(pm, "toolchain", return_value="c" * 64), \
+             patch.object(pm, "target_digest", return_value="t" * 64), \
+             patch.object(pm, "validate_plan_job"), \
              patch.object(pm, "verify") as mock_verify:
             try:
                 pm.main()
@@ -332,11 +325,8 @@ class EndToEndRoutingAndIntentTests(unittest.TestCase):
             return mock_plan_store
         mock_azure.store.side_effect = store_side_effect
         mock_azure.locked_days.return_value = 7
-        sys.argv = ["pipeline.py", "apply",
-                     "--plan-run-id", "123",
-                     "--plan-run-attempt", "1",
-                     "--plan-sha256", self._digest(b"plan-data")]
-        with patch.dict("os.environ", {"GITHUB_RUN_ID": "456", "GITHUB_SHA": "a" * 40,
+        sys.argv = ["pipeline.py", "apply"]
+        with patch.dict("os.environ", {"GITHUB_RUN_ID": "456", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": "a" * 40,
                                         "PLAN_INTENT": self._digest("plan")}, clear=True), \
              contextlib.redirect_stdout(io.StringIO()), \
              patch.object(pm, "trusted_context"), \
@@ -354,7 +344,10 @@ class EndToEndRoutingAndIntentTests(unittest.TestCase):
                  "resource_groups": []
              }), \
              patch.object(pm, "Azure", return_value=mock_azure), \
-             patch.object(pm, "provenance", return_value=("foundation/123/1", mock_run, "a" * 40)), \
+             patch.object(pm, "provenance", return_value=("foundation/456/1", mock_run, "a" * 40)), \
+             patch.object(pm, "toolchain", return_value="c" * 64), \
+             patch.object(pm, "target_digest", return_value="t" * 64), \
+             patch.object(pm, "validate_plan_job"), \
              patch.object(pm, "verify") as mock_verify:
             try:
                 pm.main()

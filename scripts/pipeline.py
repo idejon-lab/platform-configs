@@ -13,14 +13,13 @@ import sys
 import tarfile
 import uuid
 from enrollment_contract import validate_enrollment
-from protocol import Rejected, approve, canonical, consume, digest, plan_counts, run_key, validate_manifest, verify, rejection_code, FOUNDATION_TTL, CODE_REMOTE_FAILURE
+from protocol import Rejected, approve, canonical, consume, digest, plan_counts, run_key, validate_manifest, validate_provenance, validate_provenance_same_run, validate_plan_job_output, verify, rejection_code, FOUNDATION_TTL, CODE_REMOTE_FAILURE
 from cloud import Azure, AzureTokenFailure, RemoteHTTPFailure, github, load_config, request, trusted_context, verify_environment
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / ".runtime"
 TF = "1.17.2"
 NUMBER = re.compile(r"[1-9][0-9]{0,19}\Z")
-HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 
 # Strict fixed allowlist: maps CLI operation names to intent values used in
 # plan manifests and receipt intent binding.  Never accept both modes; hash
@@ -52,29 +51,45 @@ def setup():
     os.chmod(RUNTIME, 0o700)
     os.umask(0o077)
 
-def validate_plan_inputs(plan_run_id, plan_run_attempt, plan_sha256):
-    """Validate plan provenance inputs before approved operations.
-
-    Must reject: invalid numeric IDs, self-references, non-hex digests.
-    Raises Rejected with a fixed code — never interpolates untrusted input.
-    """
-    if not NUMBER.fullmatch(str(plan_run_id)):
-        raise Rejected("invalid plan run id")
-    if not NUMBER.fullmatch(str(plan_run_attempt)):
-        raise Rejected("invalid plan run attempt")
-    if not HEX64.fullmatch(plan_sha256):
-        raise Rejected("invalid plan sha256 digest")
-    # Self-reference check: the plan must come from a different workflow run
-    current_run_id = os.environ.get("GITHUB_RUN_ID", "")
-    if NUMBER.fullmatch(current_run_id) and str(plan_run_id) == str(current_run_id):
-        raise Rejected("plan run must differ from apply run")
-
 def provenance(run_id, attempt):
     key = run_key(run_id, attempt)
     prefix = "/repos/idejon-lab/platform-configs"
     run = github(prefix + f"/actions/runs/{run_id}/attempts/{attempt}")
     head = github(prefix + "/git/ref/heads/main")["object"]["sha"]
     return key, run, head
+
+
+def validate_plan_job(run_id, run_attempt, expected_commit):
+    """Validate that the sibling *plan* job in the current run succeeded.
+
+    For same-run approval the parent run's conclusion is ``null``/``in_progress``;
+    we must check the *plan* job's own status from the GitHub API.
+
+    This is called **only** from the approval path. The plan job status is
+    verified against the current run/attempt/commit to prevent trusting an
+    arbitrary (even if successful) run whose metadata might be spoofed from
+    dispatch inputs.
+
+    Raises:
+        Rejected: If the plan job is missing, failed, or the commit mismatches.
+    """
+    jobs_path = "/repos/idejon-lab/platform-configs/actions/runs/" + str(run_id) + "/attempts/" + str(run_attempt) + "/jobs"
+    try:
+        jobs_resp = json.loads(
+            request("https://api.github.com" + jobs_path, headers={
+                "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            })
+        )
+    except RemoteHTTPFailure:
+        raise Rejected("plan job status unavailable") from None
+    except Exception:
+        raise Rejected("plan job status unavailable") from None
+
+    jobs_list = jobs_resp.get("jobs", [])
+    validate_plan_job_output(jobs_list, expected_commit)
+
 
 def target_digest(config):
     return digest(canonical({k: config[k] for k in ("project", "tenant_id", "subscription_id", "region", "backend", "resource_groups")}))
@@ -381,8 +396,8 @@ def plan(config, intent):
             pass
         _finalizer(store, key, log, manifest, operation="plan")
 
-def approval(config, run_id, attempt, expected_digest, expected_path, intent):
-    key, run, head = provenance(run_id, attempt)
+def approval(config, expected_path, intent):
+    key, run, head = provenance(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])
     azure = Azure(config, "approval_writer")
     plans_store = azure.store(config["artifact_storage"]["plans_container"])
     try:
@@ -394,13 +409,16 @@ def approval(config, run_id, attempt, expected_digest, expected_path, intent):
     # Verify the intent hash matches the manifest before binding to receipt.
     if manifest["int"] != intent:
         raise Rejected("intended operation does not match manifest intent")
-    receipt = approve(manifest, expected_digest, run, head, datetime.now(timezone.utc), os.environ["GITHUB_RUN_ID"], expected_path=expected_path, intent=intent)
+    # Validate the sibling *plan* job succeeded before allowing operator approval.
+    # Parent run conclusion may be null/in_progress for same-run workflows.
+    validate_plan_job(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"], manifest["source_commit"])
+    receipt = approve(manifest, manifest["plan_sha256"], run, head, datetime.now(timezone.utc), os.environ["GITHUB_RUN_ID"], expected_path=expected_path, intent=intent)
     azure.locked_days(config["artifact_storage"]["consumption_container"])
     azure.store(config["artifact_storage"]["approvals_container"]).create(key + "/approval.json", canonical(receipt))
     output("approved")
 
-def apply(config, run_id, attempt, expected_sha256, intent):
-    key, run, head = provenance(run_id, attempt)
+def apply(config, intent):
+    key, run, head = provenance(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])
     azure = Azure(config, "foundation_apply")
     a = config["artifact_storage"]
     approvals_store = azure.store(a["approvals_container"])
@@ -418,10 +436,10 @@ def apply(config, run_id, attempt, expected_sha256, intent):
     # that BOTH receipt and manifest share that same intent — cross-mode reuse
     # is rejected. The intent is already derived from DESTROY_PLAN_MAPPING in
     # main(); verify it matches the receipt and manifest independently.
-    manifest = verify(receipt, data, "foundation-public", run, head, datetime.now(timezone.utc), run_id, attempt, toolchain(), target_digest(config), expected_path=".github/workflows/foundation.yml", expected_intent=intent, receipt_int=receipt["int"])
-    # Post-verify explicit digest gate: operator-provided SHA256 must equal manifest.
-    if expected_sha256 != manifest["plan_sha256"]:
-        raise Rejected("reviewed plan digest mismatch")
+    # Validate the sibling *plan* job succeeded before applying (same-run / replay defence).
+    receipt_manifest = receipt.get("manifest", {})
+    validate_plan_job(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"], receipt_manifest.get("source_commit", ""))
+    manifest = verify(receipt, data, "foundation-public", run, head, datetime.now(timezone.utc), key.split("/")[1], key.split("/")[2], toolchain(), target_digest(config), expected_path=".github/workflows/foundation.yml", expected_intent=intent, receipt_int=receipt["int"])
     if receipt["approval_run_id"] != os.environ["GITHUB_RUN_ID"]:
         raise Rejected("approval and apply run mismatch")
     if manifest["source_commit"] != os.environ["GITHUB_SHA"]:
@@ -441,28 +459,16 @@ def apply(config, run_id, attempt, expected_sha256, intent):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("operation", choices=["validate-inputs", "verify-plan", "verify-approve", "verify-apply", "smoke", "plan", "approve", "apply", "destroy-plan", "destroy-apply"])
-    parser.add_argument("--plan-run-id")
-    parser.add_argument("--plan-run-attempt")
-    parser.add_argument("--plan-sha256")
+    parser.add_argument("operation", choices=["verify-plan", "verify-apply", "smoke", "plan", "approve", "apply", "destroy-plan", "destroy-apply"])
     args = parser.parse_args()
     stage = "workflow-context"
     # Fixed allowlist: map CLI operation → intent hash (hashed once in plan).
     # Never accept both modes; intent flows plan → approve (receipt) → verify.
     op_intent = DESTROY_PLAN_MAPPING.get(args.operation, "plan")
     try:
-        # validate-inputs runs before OIDC/env checks (ungated).
-        # Rejected exceptions are caught by the except clause below.
-        if args.operation == "validate-inputs":
-            plan_run_id = os.environ.get("PLAN_RUN_ID", args.plan_run_id or "")
-            plan_run_attempt = os.environ.get("PLAN_RUN_ATTEMPT", args.plan_run_attempt or "")
-            plan_sha256 = os.environ.get("PLAN_SHA256", args.plan_sha256 or "")
-            validate_plan_inputs(plan_run_id, plan_run_attempt, plan_sha256)
-            output("input-validation-passed")
-            return 0
         trusted_context("idejon-lab/platform-configs")
         setup()
-        name = "foundation-plan" if args.operation in {"verify-plan", "smoke", "plan", "destroy-plan"} else "foundation-approve" if args.operation in {"verify-approve", "approve"} else "foundation-apply"
+        name = "foundation-plan" if args.operation in {"verify-plan", "smoke", "plan", "destroy-plan"} else "foundation-approve" if args.operation in {"verify-apply", "approve"} else "foundation-apply"
         stage = "environment-policy"
         verify_environment(name)
         stage = "receipt-validation"
@@ -477,18 +483,10 @@ def main():
             plan(config, intent)
         elif args.operation == "approve":
             intent = os.environ.get("PLAN_INTENT", op_intent)
-            plan_run_id = os.environ.get("PLAN_RUN_ID", args.plan_run_id or "")
-            plan_run_attempt = os.environ.get("PLAN_RUN_ATTEMPT", args.plan_run_attempt or "")
-            plan_sha256 = os.environ.get("PLAN_SHA256", args.plan_sha256 or "")
-            validate_plan_inputs(plan_run_id, plan_run_attempt, plan_sha256)
-            approval(config, plan_run_id, plan_run_attempt, plan_sha256, ".github/workflows/foundation.yml", intent)
+            approval(config, ".github/workflows/foundation.yml", intent)
         else:
             intent = os.environ.get("PLAN_INTENT", op_intent)
-            plan_run_id = os.environ.get("PLAN_RUN_ID", args.plan_run_id or "")
-            plan_run_attempt = os.environ.get("PLAN_RUN_ATTEMPT", args.plan_run_attempt or "")
-            plan_sha256 = os.environ.get("PLAN_SHA256", args.plan_sha256 or "")
-            validate_plan_inputs(plan_run_id, plan_run_attempt, plan_sha256)
-            apply(config, plan_run_id, plan_run_attempt, plan_sha256, intent)
+            apply(config, intent)
     except SmokeFailure as error:
         summary = {"stage": error.stage, "cleanup": "failed" if error.cleanup_failed else "ok"}
         if error.http_status is not None:
