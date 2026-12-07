@@ -49,10 +49,17 @@ CODE_DIAGNOSTIC_MISSING = "diagnostic-missing"
 CODE_PROVENANCE_MISMATCH   = "provenance-mismatch"
 CODE_STALE_COMMIT          = "stale-commit"
 CODE_IDENTITY_TOKEN        = "identity-token"
+CODE_GITHUB_OIDC_TOKEN     = "github-oidc-token"
+CODE_OIDC_CLAIMS           = "oidc-claims"
+CODE_ENTRA_TOKEN_EXCHANGE  = "entra-token-exchange"
 
 # Resource / storage failures
 CODE_TARGET_MISMATCH       = "target-mismatch"
 CODE_RETENTION_WRITE       = "retention-write"
+
+
+# Generic remote request failures (non-identity)
+CODE_REMOTE_FAILURE        = "remote-failure"
 
 # Catch-all (safe generic fallback)
 CODE_UNKNOWN_ERROR         = "unknown-error"
@@ -111,9 +118,12 @@ def rejection_code(rejected: Rejected) -> str:
         "exact authenticated bootstrap artifact required": CODE_UNAUTHORISED,
         "remote request rejected":        CODE_IDENTITY_TOKEN,
         "redirects are forbidden":        CODE_IDENTITY_TOKEN,
-        "remote HTTP request rejected":   CODE_IDENTITY_TOKEN,
-        "Azure OIDC token request rejected": CODE_IDENTITY_TOKEN,
-        "unexpected GitHub API scope":    CODE_UNAUTHORISED,
+        "remote HTTP request rejected":   CODE_REMOTE_FAILURE,
+        "github-oidc-token":            CODE_GITHUB_OIDC_TOKEN,
+        "oidc-claims":                  CODE_OIDC_CLAIMS,
+        "entra-token-exchange":         CODE_ENTRA_TOKEN_EXCHANGE,
+        "azure-token-failure":          CODE_IDENTITY_TOKEN,
+        "unexpected GitHub API scope":  CODE_UNAUTHORISED,
         "required environment reviewer not configured": CODE_UNAUTHORISED,
         "unexpected environment reviewer policy": CODE_UNAUTHORISED,
         "administrator environment bypass must be disabled": CODE_UNAUTHORISED,
@@ -130,7 +140,6 @@ def rejection_code(rejected: Rejected) -> str:
         "bootstrap GitHub binding mismatch": CODE_UNAUTHORISED,
         "identity not configured":        CODE_IDENTITY_TOKEN,
         "invalid OIDC endpoint":          CODE_IDENTITY_TOKEN,
-        "oidc-claims":                    CODE_IDENTITY_TOKEN,
         "locked replay protection not deployed": CODE_RETENTION_WRITE,
         "invalid container":              CODE_UNAUTHORISED,
         "invalid artifact key":           CODE_UNAUTHORISED,
@@ -218,7 +227,14 @@ def validate_provenance(manifest, run, trusted_head, *, expected_path):
     if run.get("repository", {}).get("full_name") != manifest["repository"] or trusted_head != manifest["source_commit"]:
         raise Rejected("source is no longer the trusted main commit")
 
-def approve(manifest, expected_digest, run, trusted_head, now, approval_run_id, *, expected_path):
+def approve(manifest, expected_digest, run, trusted_head, now, approval_run_id, *, expected_path, intent=None):
+    """Approve a manifest and bind the operator's intent into the receipt.
+
+    The intent (hash) is stored as a first-class field so consumption can
+    verify the operator's intent against the receipt independently of the
+    manifest – the manifest may be rotated while the receipt intent stays
+    fixed to the approved intent hash.
+    """
     validate_provenance(manifest, run, trusted_head, expected_path=expected_path)
     if not HEX.fullmatch(expected_digest) or expected_digest != manifest["plan_sha256"]:
         raise Rejected("reviewed plan digest mismatch")
@@ -226,11 +242,20 @@ def approve(manifest, expected_digest, run, trusted_head, now, approval_run_id, 
         raise Rejected("invalid approval run")
     if not timestamp(manifest["created_at"]) <= now < timestamp(manifest["expires_at"]):
         raise Rejected("plan expired or clock invalid")
-    return {"schema_version": 1, "manifest": manifest, "approved_at": now.isoformat(), "approval_repository": "idejon-lab/platform-configs", "approval_environment": "foundation-approve", "approval_run_id": str(approval_run_id)}
+    return {"schema_version": 1, "manifest": manifest, "approved_at": now.isoformat(), "approval_repository": "idejon-lab/platform-configs", "approval_environment": "foundation-approve", "approval_run_id": str(approval_run_id), "int": intent}
 
-EXPECTED_RECEIPT_FIELDS = {"schema_version", "manifest", "approved_at", "approval_repository", "approval_environment", "approval_run_id"}
+EXPECTED_RECEIPT_FIELDS = {"schema_version", "manifest", "approved_at", "approval_repository", "approval_environment", "approval_run_id", "int"}
 
-def verify(receipt, plan_bytes, executor, run, trusted_head, now, expected_run_id, expected_attempt, toolchain_sha256, target_sha256, expected_path, expected_intent):
+def verify(receipt, plan_bytes, executor, run, trusted_head, now, expected_run_id, expected_attempt, toolchain_sha256, target_sha256, expected_path, expected_intent, receipt_int):
+    """Verify an approved plan and receipt.
+
+    *expected_intent* is the intent hash derived independently from the
+    strict operation allowlist (not from the operator's CLI or receipt).
+    *receipt_int* is the intent hash bound in the receipt at approval time.
+
+    Both must match the manifest intent — this prevents cross-mode reuse
+    where a plan-mode receipt is consumed by a destroy-apply operation.
+    """
     if set(receipt) != EXPECTED_RECEIPT_FIELDS or receipt["schema_version"] != 1:
         raise Rejected("invalid receipt schema")
     if receipt["approval_repository"] != "idejon-lab/platform-configs" or receipt["approval_environment"] != "foundation-approve":
@@ -239,7 +264,7 @@ def verify(receipt, plan_bytes, executor, run, trusted_head, now, expected_run_i
     validate_provenance(m, run, trusted_head, expected_path=expected_path)
     if (str(m["run_id"]), str(m["run_attempt"])) != (str(expected_run_id), str(expected_attempt)):
         raise Rejected("receipt belongs to a different run")
-    if m["executor"] != executor or digest(plan_bytes) != m["plan_sha256"] or m["toolchain_sha256"] != toolchain_sha256 or m["target_sha256"] != target_sha256 or m["int"] != expected_intent:
+    if m["executor"] != executor or digest(plan_bytes) != m["plan_sha256"] or m["toolchain_sha256"] != toolchain_sha256 or m["target_sha256"] != target_sha256 or m["int"] != expected_intent or m["int"] != receipt_int:
         raise Rejected("plan, executor or toolchain mismatch")
     if not timestamp(m["created_at"]) <= timestamp(receipt["approved_at"]) <= now < timestamp(m["expires_at"]):
         raise Rejected("approval expired or clock invalid")
