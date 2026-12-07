@@ -7,7 +7,7 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
-from protocol import Rejected
+from protocol import Rejected, CODE_INTENT_MISMATCH
 
 UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\Z")
 ACCOUNT = re.compile(r"[a-z0-9]{3,24}\Z")

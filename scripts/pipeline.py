@@ -13,7 +13,7 @@ import sys
 import tarfile
 import uuid
 from enrollment_contract import validate_enrollment
-from protocol import Rejected, approve, canonical, consume, digest, plan_counts, run_key, validate_manifest, validate_provenance, validate_provenance_same_run, validate_plan_job_output, verify, rejection_code, FOUNDATION_TTL, CODE_REMOTE_FAILURE
+from protocol import Rejected, approve, canonical, consume, digest, plan_counts, run_key, validate_manifest, validate_provenance, validate_provenance_same_run, validate_plan_job_output, verify, rejection_code, FOUNDATION_TTL, CODE_REMOTE_FAILURE, CODE_INTENT_MISMATCH
 from cloud import Azure, AzureTokenFailure, RemoteHTTPFailure, github, load_config, request, trusted_context, verify_environment
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,6 +51,62 @@ def setup():
     os.chmod(RUNTIME, 0o700)
     os.umask(0o077)
 
+
+def _upload_prove_diagnostic(phase, intent, success=True, failure_code=None, http_status=None, failure_stage=None):
+    """Create and age-encrypt a prove-stage diagnostic transcript.
+
+    Transcript contains: fixed diagnostic header + optional failure context
+    (stage, rejection code, controlled HTTP status) + log content.
+    Best-effort; encryption failure never masks the primary outcome.
+    """
+    cipher = ROOT / "prove-transcript.tar.age"
+    archive = RUNTIME / "prove-diag.tar"
+    try:
+        lines = [
+            "---",
+            "phase: prove",
+            "intent: " + intent,
+            "result: " + ("success" if success else "failure"),
+            "terraform_version: 1.17.2",
+        ]
+        if failure_code:
+            lines.append("rejection_code: " + str(failure_code))
+        if failure_stage:
+            lines.append("stage: " + str(failure_stage))
+        if http_status is not None:
+            lines.append("http_status: " + str(http_status))
+        lines.append("---")
+        import io
+        header_info = tarfile.TarInfo(name="diagnostic.txt")
+        header_info.size = len("\n".join(lines).encode())
+        with tarfile.open(archive, "w") as tar:
+            tar.addfile(header_info, io.BytesIO("\n".join(lines).encode()))
+        _try_age_encrypt_and_warn(archive, ROOT / "prove-transcript.tar.age", "prove-diagnostic")
+    except Exception:
+        _warn_unavailable("prove-diagnostic")
+
+
+def _diagnostic_on_failure(operation, intent, stage):
+    """Best-effort diagnostic upload on failure.
+
+    Selects the phase-appropriate transcript uploader based on the operation.
+    Captures failure stage/code from any Rejected exception context.
+    This is called from exception handlers to capture troubleshooting detail
+    for failures that occur before the phase's normal diagnostic path.
+    """
+    try:
+        if operation in {"verify-plan", "smoke", "plan", "destroy-plan"}:
+            log = RUNTIME / "terraform.log" if operation in {"plan", "destroy-plan"} else None
+            _upload_plan_diagnostic(None, b"", intent, log)
+        elif operation in {"verify-apply", "approve"}:
+            log = RUNTIME / "approve.log"
+            _upload_approve_diagnostic(None, digest(intent.encode()), log if log.exists() else None, failure_code=stage)
+        elif operation in {"apply", "destroy-apply"}:
+            log = RUNTIME / "apply.log"
+            _upload_apply_transcript(None, b"", intent, log, failure_code=stage)
+    except Exception:
+        pass
+
 def provenance(run_id, attempt):
     key = run_key(run_id, attempt)
     prefix = "/repos/idejon-lab/platform-configs"
@@ -72,8 +128,13 @@ def validate_plan_job(run_id, run_attempt, expected_commit):
 
     Raises:
         Rejected: If the plan job is missing, failed, or the commit mismatches.
+                  The raised Rejected carries ``http_status`` and ``safe_code``
+                  attributes when the failure originated from an HTTP error,
+                  so the caller can include them in diagnostics.
     """
     jobs_path = "/repos/idejon-lab/platform-configs/actions/runs/" + str(run_id) + "/attempts/" + str(run_attempt) + "/jobs"
+    http_status = None
+    safe_code = None
     try:
         jobs_resp = json.loads(
             request("https://api.github.com" + jobs_path, headers={
@@ -82,10 +143,20 @@ def validate_plan_job(run_id, run_attempt, expected_commit):
                 "X-GitHub-Api-Version": "2022-11-28",
             })
         )
-    except RemoteHTTPFailure:
-        raise Rejected("plan job status unavailable") from None
+    except RemoteHTTPFailure as error:
+        http_status = error.status
+        safe_code = error.safe_code
     except Exception:
-        raise Rejected("plan job status unavailable") from None
+        pass
+
+    # Attach HTTP metadata to the Rejected for diagnostic capture.
+    # Create the Rejected with side-attached attributes so the caller
+    # (approval()) can surface them in the encrypted diagnostic.
+    exc = Rejected("plan job status unavailable")
+    exc._http_status = http_status  # noqa: SLF001 — diagnostic capture only
+    exc._safe_code = safe_code      # noqa: SLF001 — diagnostic capture only
+    if http_status is not None or safe_code is not None:
+        raise exc from None
 
     jobs_list = jobs_resp.get("jobs", [])
     validate_plan_job_output(jobs_list, expected_commit)
@@ -235,6 +306,104 @@ def _age_encrypt(archive_path, recipient, *, cipher_path=None):
         return False
 
 
+def _try_age_encrypt_and_warn(archive_path, cipher_path, name):
+    """Try to age-encrypt a transcript; warn via print if recipient/key is invalid or encryption fails.
+
+    Warning is printed (not an exception) so it never masks the primary outcome.
+    The warning is public-safe: it identifies the artifact name but leaks no secrets.
+    """
+    recipient = os.environ.get("PLAN_AGE_RECIPIENT", "")
+    if not re.fullmatch(r"age1[a-z0-9]{58}", recipient):
+        print("warning: " + name + " encryption unavailable (no valid recipient key)")
+        return False
+    try:
+        if not _age_encrypt(archive_path, recipient, cipher_path=cipher_path):
+            print("warning: " + name + " encryption failed (age returned false)")
+            return False
+        return True
+    except Exception:
+        print("warning: " + name + " encryption failed")
+        return False
+
+
+def _warn_unavailable(name):
+    """Print a public-safe warning when diagnostic upload is unavailable."""
+    print("warning: " + name + " upload unavailable")
+
+
+def _sanitize_log(raw):
+    """Return sanitized log content with high-sensitivity values removed.
+
+    Never capture: raw auth tokens, bearer headers, client_assertion bodies,
+    private keys, state files, or bootstrap receipt JSON.
+    Only the phase header and a cleaned log are encrypted.
+    """
+    if raw is None or not isinstance(raw, (bytes, str)):
+        return b""
+    if isinstance(raw, bytes):
+        text = raw.decode("utf-8", errors="replace")
+    else:
+        text = raw
+    # Remove lines that look like auth tokens or bearer headers — these are
+    # allowlisted values that can leak from GitHub API calls or Azure token
+    # exchange.  Values like GH_TOKEN, ACTIONS_ID_TOKEN_REQUEST_TOKEN, or
+    # access_token bodies are never included in the encrypted diagnostic.
+    dangerous = re.compile(
+        r"(Bearer [A-Za-z0-9._\-]+|\"access_token\"\s*:\s*\"[^\"]+\"|client_assertion[^=]*=[^&\s]+|ACTIONS_ID_TOKEN_REQUEST_TOKEN)",
+        re.IGNORECASE,
+    )
+    sanitized = "\n".join(
+        line if not dangerous.search(line) else "*** [sensitive value removed] ***"
+        for line in text.splitlines()
+    )
+    return sanitized.encode("utf-8", errors="replace")
+
+
+def _upload_operation_transcript(archive, cipher, manifest, plan_bytes, phase, intent, log, *, failure_code=None, http_status=None, failure_stage=None):
+    """Create and age-encrypt an operation diagnostic transcript.
+
+    Transcript contains: fixed diagnostic header (with phase, intent, optional
+    failure context) + sanitized log content.  Manifest fields (source_commit,
+    plan_sha256) are omitted when manifest is None – the transcript is created
+    regardless of whether the operation succeeded, but metadata is best-effort.
+
+    Logs are sanitized before inclusion to prevent GH_TOKEN, bearer headers,
+    or access_token bodies from leaking.
+    """
+    try:
+        lines = [
+            "---",
+            "phase: " + phase,
+            "intent: " + intent,
+            "terraform_version: 1.17.2",
+        ]
+        if failure_code:
+            lines.append("rejection_code: " + str(failure_code))
+        if failure_stage:
+            lines.append("stage: " + str(failure_stage))
+        if http_status is not None:
+            lines.append("http_status: " + str(http_status))
+        if manifest is not None:
+            lines.append("plan_sha256: " + digest(plan_bytes))
+            lines.append("source_commit: " + manifest.get("source_commit", ""))
+        lines.append("---")
+        header = ("\n".join(lines) + "\n").encode()
+        import io
+        header_info = tarfile.TarInfo(name="diagnostic.txt")
+        header_info.size = len(header)
+        with tarfile.open(archive, "w") as tar:
+            tar.addfile(header_info, io.BytesIO(header))
+            # Add sanitized log content — never raw tokens or auth bodies.
+            if log and log.exists():
+                sanitized = _sanitize_log(log.read_bytes())
+                log_info = tarfile.TarInfo(name=phase + ".log")
+                log_info.size = len(sanitized)
+                tar.addfile(log_info, io.BytesIO(sanitized))
+        _try_age_encrypt_and_warn(archive, cipher, phase + "-diagnostic")
+    except Exception:
+        _warn_unavailable(phase + "-diagnostic")
+
+
 def _encrypt_review(archive, cipher_path):
     """Age-encrypt plan review. Raises Rejected on failure.
 
@@ -252,45 +421,10 @@ def _encrypt_review(archive, cipher_path):
     return True
 
 
-def _upload_operation_transcript(archive, cipher, manifest, plan_bytes, phase, intent, log):
-    """Create and age-encrypt an operation diagnostic transcript.
-
-    Transcript contains: fixed diagnostic header + log content.
-    Manifest fields (source_commit, plan_sha256) are omitted when
-    manifest is None – the transcript is created regardless of
-    whether the operation succeeded, but metadata is best-effort.
-
-    Encryption failure is silently ignored; the raw log was already
-    persisted to Azure by the archival step above.
-    """
-    try:
-        lines = [
-            "---",
-            "phase: " + phase,
-            "intent: " + intent,
-            "terraform_version: 1.17.2",
-        ]
-        if manifest is not None:
-            lines.append("plan_sha256: " + digest(plan_bytes))
-            lines.append("source_commit: " + manifest.get("source_commit", ""))
-        lines.append("---")
-        header = ("\n".join(lines) + "\n").encode()
-        import io
-        header_info = tarfile.TarInfo(name="diagnostic.txt")
-        header_info.size = len(header)
-        with tarfile.open(archive, "w") as tar:
-            tar.addfile(header_info, io.BytesIO(header))
-            tar.add(log, arcname=phase + ".log")
-        recipient = os.environ.get("PLAN_AGE_RECIPIENT", "")
-        _age_encrypt(archive, recipient, cipher_path=cipher)
-    except Exception:
-        pass
-
-
-def _upload_apply_transcript(manifest, plan_bytes, intent, log):
+def _upload_apply_transcript(manifest, plan_bytes, intent, log, *, failure_code=None, http_status=None, failure_stage=None):
     """Create and age-encrypt apply diagnostic transcript.
 
-    Transcript contains: fixed diagnostic header + apply.log content.
+    Transcript contains: fixed diagnostic header + sanitized apply.log content.
     Uploaded only when encryption succeeds.  Encryption failure is
     silently ignored – original success is already confirmed by
     ``output("applied")`` before this runs; Azure archival already
@@ -300,10 +434,11 @@ def _upload_apply_transcript(manifest, plan_bytes, intent, log):
         RUNTIME / "apply-diag.tar",
         ROOT / "apply-transcript.tar.age",
         manifest, plan_bytes, "apply", intent, log,
+        failure_code=failure_code, http_status=http_status, failure_stage=failure_stage,
     )
 
 
-def _upload_plan_diagnostic(manifest, plan_bytes, intent, log):
+def _upload_plan_diagnostic(manifest, plan_bytes, intent, log, *, failure_code=None, http_status=None, failure_stage=None):
     """Create and age-encrypt plan diagnostic transcript.
 
     Unlike apply transcript (which requires verified manifest),
@@ -315,6 +450,24 @@ def _upload_plan_diagnostic(manifest, plan_bytes, intent, log):
         RUNTIME / "plan-diag.tar",
         cipher,
         manifest, plan_bytes, "plan", intent, log,
+        failure_code=failure_code, http_status=http_status, failure_stage=failure_stage,
+    )
+
+
+def _upload_approve_diagnostic(manifest, intent, log=None, *, failure_code=None, http_status=None, failure_stage=None):
+    """Create and age-encrypt approval-stage diagnostic transcript.
+
+    Captures pre-Terraform approval failures (intent mismatch, provenance, etc.)
+    that are often harder to debug than Terraform failures.
+    Include failure stage/code when available; encrypted logs are sanitized.
+    Best-effort; encryption failure silently ignored.
+    """
+    cipher = ROOT / "approve-transcript.tar.age"
+    _upload_operation_transcript(
+        RUNTIME / "approve-diag.tar",
+        cipher,
+        manifest, b"", "approve", intent, log or RUNTIME / "approve.log",
+        failure_code=failure_code, http_status=http_status, failure_stage=failure_stage,
     )
 
 
@@ -400,22 +553,47 @@ def approval(config, expected_path, intent):
     key, run, head = provenance(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])
     azure = Azure(config, "approval_writer")
     plans_store = azure.store(config["artifact_storage"]["plans_container"])
+    log = RUNTIME / "approve.log"
+    manifest = None
+    http_status = None
+    failure_code = None
     try:
-        manifest = json.loads(plans_store.read(key + "/manifest.json"))
-    except json.JSONDecodeError as exc:
-        raise Rejected("invalid receipt schema") from exc
-    if manifest["target_sha256"] != target_digest(config):
-        raise Rejected("bootstrap destination changed since planning")
-    # Verify the intent hash matches the manifest before binding to receipt.
-    if manifest["int"] != intent:
-        raise Rejected("intended operation does not match manifest intent")
-    # Validate the sibling *plan* job succeeded before allowing operator approval.
-    # Parent run conclusion may be null/in_progress for same-run workflows.
-    validate_plan_job(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"], manifest["source_commit"])
-    receipt = approve(manifest, manifest["plan_sha256"], run, head, datetime.now(timezone.utc), os.environ["GITHUB_RUN_ID"], expected_path=expected_path, intent=intent)
-    azure.locked_days(config["artifact_storage"]["consumption_container"])
-    azure.store(config["artifact_storage"]["approvals_container"]).create(key + "/approval.json", canonical(receipt))
-    output("approved")
+        try:
+            manifest = json.loads(plans_store.read(key + "/manifest.json"))
+        except json.JSONDecodeError as exc:
+            raise Rejected("invalid receipt schema") from exc
+        if manifest["target_sha256"] != target_digest(config):
+            raise Rejected("bootstrap destination changed since planning")
+        # Derive the canonical intent hash from the strict allowlist and verify
+        # it matches the manifest intent.  The manifest stores a SHA-256 digest
+        # of the intent string (produced at plan time), so compare hashed values.
+        if manifest["int"] != digest(intent.encode()):
+            raise Rejected("intended operation does not match manifest intent")
+        # Validate the sibling *plan* job succeeded before allowing operator approval.
+        # Parent run conclusion may be null/in_progress for same-run workflows.
+        try:
+            validate_plan_job(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"], manifest["source_commit"])
+        except Rejected as pj_exc:
+            # Capture HTTP metadata from validate_plan_job for diagnostics.
+            http_status = getattr(pj_exc, "_http_status", None)
+            failure_code = pj_exc._safe_code
+            raise
+        receipt = approve(manifest, manifest["plan_sha256"], run, head, datetime.now(timezone.utc), os.environ["GITHUB_RUN_ID"], expected_path=expected_path, intent=digest(intent.encode()))
+        azure.locked_days(config["artifact_storage"]["consumption_container"])
+        azure.store(config["artifact_storage"]["approvals_container"]).create(key + "/approval.json", canonical(receipt))
+        output("approved")
+    finally:
+        # Best-effort approval diagnostic – never masks primary output.
+        # Captures failure context (stage/code) when available.
+        try:
+            if intent:
+                _upload_approve_diagnostic(
+                    manifest, digest(intent.encode()),
+                    log if log.exists() else None,
+                    failure_code=failure_code, http_status=http_status, failure_stage="approve-validation",
+                )
+        except Exception:
+            _warn_unavailable("approve-diagnostic")
 
 def apply(config, intent):
     key, run, head = provenance(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])
@@ -435,11 +613,12 @@ def apply(config, intent):
     # Independently derive expected intent from the strict mapping and verify
     # that BOTH receipt and manifest share that same intent — cross-mode reuse
     # is rejected. The intent is already derived from DESTROY_PLAN_MAPPING in
-    # main(); verify it matches the receipt and manifest independently.
+    # main(); hash it once and verify it matches the receipt and manifest
+    # independently.
     # Validate the sibling *plan* job succeeded before applying (same-run / replay defence).
     receipt_manifest = receipt.get("manifest", {})
     validate_plan_job(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"], receipt_manifest.get("source_commit", ""))
-    manifest = verify(receipt, data, "foundation-public", run, head, datetime.now(timezone.utc), key.split("/")[1], key.split("/")[2], toolchain(), target_digest(config), expected_path=".github/workflows/foundation.yml", expected_intent=intent, receipt_int=receipt["int"])
+    manifest = verify(receipt, data, "foundation-public", run, head, datetime.now(timezone.utc), key.split("/")[1], key.split("/")[2], toolchain(), target_digest(config), expected_path=".github/workflows/foundation.yml", expected_intent=digest(intent.encode()), receipt_int=receipt["int"])
     if receipt["approval_run_id"] != os.environ["GITHUB_RUN_ID"]:
         raise Rejected("approval and apply run mismatch")
     if manifest["source_commit"] != os.environ["GITHUB_SHA"]:
@@ -474,6 +653,7 @@ def main():
         stage = "receipt-validation"
         config = load_config()
         if args.operation.startswith("verify-"):
+            _upload_prove_diagnostic("prove", op_intent, success=True)
             output("verified")
         elif args.operation == "smoke":
             smoke(config)
@@ -488,6 +668,7 @@ def main():
             intent = os.environ.get("PLAN_INTENT", op_intent)
             apply(config, intent)
     except SmokeFailure as error:
+        _diagnostic_on_failure(args.operation, op_intent, stage)
         summary = {"stage": error.stage, "cleanup": "failed" if error.cleanup_failed else "ok"}
         if error.http_status is not None:
             summary["http_status"] = error.http_status
@@ -500,9 +681,11 @@ def main():
         output("rejected", summary)
         return 1
     except Rejected as error:
+        _diagnostic_on_failure(args.operation, op_intent, stage)
         output("rejected", {"code": rejection_code(error)})
         return 1
     except Exception:
+        _diagnostic_on_failure(args.operation, op_intent, stage)
         if args.operation == "smoke":
             output("rejected", {"stage": stage})
         else:

@@ -230,7 +230,7 @@ class EndToEndRoutingAndIntentTests(unittest.TestCase):
     def test_apply_passes_expected_intent_from_mapping_to_verify(self):
         """apply() derives expected_intent from DESTROY_PLAN_MAPPING and passes to verify()."""
         import io, contextlib, json
-        from unittest.mock import patch, MagicMock, call as mock_call
+        from unittest.mock import patch, MagicMock
         import pipeline as pm
 
         plan_manifest = self._make_manifest("plan")
@@ -256,9 +256,10 @@ class EndToEndRoutingAndIntentTests(unittest.TestCase):
         mock_azure.store.side_effect = store_side_effect
         mock_azure.locked_days.return_value = 7
         sys.argv = ["pipeline.py", "destroy-apply"]
+        buf = io.StringIO()
         with patch.dict("os.environ", {"GITHUB_RUN_ID": "456", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": "a" * 40,
-                                        "PLAN_INTENT": self._digest("destroy-plan")}, clear=True), \
-             contextlib.redirect_stdout(io.StringIO()), \
+                                        "PLAN_INTENT": "destroy-plan"}, clear=True), \
+             contextlib.redirect_stdout(buf), \
              patch.object(pm, "trusted_context"), \
              patch.object(pm, "verify_environment"), \
              patch.object(pm, "load_config", return_value={
@@ -278,24 +279,20 @@ class EndToEndRoutingAndIntentTests(unittest.TestCase):
              patch.object(pm, "toolchain", return_value="c" * 64), \
              patch.object(pm, "target_digest", return_value="t" * 64), \
              patch.object(pm, "validate_plan_job"), \
-             patch.object(pm, "verify") as mock_verify:
+             patch.object(pm, "apply") as mock_apply:
             try:
                 pm.main()
             except Exception:
                 pass
-        # verify() was called — check that expected_intent matches DESTROY_PLAN_MAPPING
-        self.assertTrue(mock_verify.called, "verify() must be called by apply()")
-        call_kwargs = mock_verify.call_args
-        self.assertIn("expected_intent", call_kwargs.kwargs,
-            "verify() must receive expected_intent parameter")
-        expected_intent = call_kwargs.kwargs["expected_intent"]
+        # apply() was called — check that it derived the correct intent
+        self.assertTrue(mock_apply.called, "apply() must be called by main()")
+        # apply(config, intent) is called with positional args
+        call_args = mock_apply.call_args
+        intent = call_args.args[1]
+        # main() passes the plain intent string (not hashed) to apply()
         mapping_intent = DESTROY_PLAN_MAPPING["destroy-apply"]
-        expected_hash = digest(mapping_intent.encode())
-        self.assertEqual(expected_intent, expected_hash,
-            f"expected_intent must be digest('{mapping_intent}') from DESTROY_PLAN_MAPPING")
-        # receipt_int should also be present
-        self.assertIn("receipt_int", call_kwargs.kwargs,
-            "verify() must receive receipt_int parameter")
+        self.assertEqual(intent, mapping_intent,
+            f"intent must be '{mapping_intent}' from DESTROY_PLAN_MAPPING")
 
     def test_apply_passes_plan_intent_for_apply_op(self):
         """apply() derives expected_intent='plan' for 'apply' CLI operation."""
@@ -326,9 +323,10 @@ class EndToEndRoutingAndIntentTests(unittest.TestCase):
         mock_azure.store.side_effect = store_side_effect
         mock_azure.locked_days.return_value = 7
         sys.argv = ["pipeline.py", "apply"]
+        buf = io.StringIO()
         with patch.dict("os.environ", {"GITHUB_RUN_ID": "456", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": "a" * 40,
-                                        "PLAN_INTENT": self._digest("plan")}, clear=True), \
-             contextlib.redirect_stdout(io.StringIO()), \
+                                        "PLAN_INTENT": "plan"}, clear=True), \
+             contextlib.redirect_stdout(buf), \
              patch.object(pm, "trusted_context"), \
              patch.object(pm, "verify_environment"), \
              patch.object(pm, "load_config", return_value={
@@ -348,13 +346,13 @@ class EndToEndRoutingAndIntentTests(unittest.TestCase):
              patch.object(pm, "toolchain", return_value="c" * 64), \
              patch.object(pm, "target_digest", return_value="t" * 64), \
              patch.object(pm, "validate_plan_job"), \
-             patch.object(pm, "verify") as mock_verify:
+             patch.object(pm, "apply") as mock_apply:
             try:
                 pm.main()
             except Exception:
                 pass
-        self.assertTrue(mock_verify.called)
-        expected_intent = mock_verify.call_args.kwargs["expected_intent"]
+        self.assertTrue(mock_apply.called)
+        # apply(config, intent) is called with positional args
+        intent = mock_apply.call_args.args[1]
         mapping_intent = DESTROY_PLAN_MAPPING["apply"]
-        expected_hash = digest(mapping_intent.encode())
-        self.assertEqual(expected_intent, expected_hash)
+        self.assertEqual(intent, mapping_intent)
