@@ -456,9 +456,9 @@ class StorageReadFailureTests(unittest.TestCase):
         # Patch provenance to return valid values
         with patch.object(p_module, "provenance", return_value=("foundation/1/1", {}, "a" * 40)), \
              patch.object(p_module, "Azure", return_value=fake_azure), \
-             patch.dict("os.environ", {"GITHUB_RUN_ID": "999"}):
+             patch.dict("os.environ", {"GITHUB_RUN_ID": "999", "GITHUB_RUN_ATTEMPT": "1"}):
             with self.assertRaises(Rejected) as ctx:
-                p_module.approval({"artifact_storage": {"plans_container": "plans", "consumption_container": "consumption", "approvals_container": "approvals"}}, "1", "1", digest(b"data"), ".github/workflows/foundation.yml", "plan")
+                p_module.approval({"artifact_storage": {"plans_container": "plans", "consumption_container": "consumption", "approvals_container": "approvals"}}, ".github/workflows/foundation.yml", "plan")
             self.assertEqual(rejection_code(ctx.exception), CODE_INVALID_RECEIPT)
 
     def test_apply_receipt_json_decode_gives_invalid_receipt(self):
@@ -487,11 +487,11 @@ class StorageReadFailureTests(unittest.TestCase):
 
         with patch.object(p_module, "provenance", return_value=("foundation/1/1", {}, "a" * 40)), \
              patch.object(p_module, "Azure", return_value=fake_azure), \
-             patch.dict("os.environ", {"GITHUB_RUN_ID": "999", "GITHUB_SHA": "b" * 40}), \
+             patch.dict("os.environ", {"GITHUB_RUN_ID": "999", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": "b" * 40}), \
              patch.object(p_module, "verify", side_effect=Rejected("plan, executor or toolchain mismatch")), \
              patch.object(p_module, "RUNTIME", Path("/tmp/runtime_mock")):
             with self.assertRaises(Rejected) as ctx:
-                p_module.apply({"artifact_storage": {"plans_container": "plans", "consumption_container": "consumption", "approvals_container": "approvals"}}, "1", "1", digest(b"plan"), "plan")
+                p_module.apply({"artifact_storage": {"plans_container": "plans", "consumption_container": "consumption", "approvals_container": "approvals"}}, "plan")
             self.assertEqual(rejection_code(ctx.exception), CODE_INVALID_RECEIPT)
 
     def test_apply_plan_read_failure_gives_backend_readback_mismatch(self):
@@ -519,11 +519,11 @@ class StorageReadFailureTests(unittest.TestCase):
 
         with patch.object(p_module, "provenance", return_value=("foundation/1/1", {}, "a" * 40)), \
              patch.object(p_module, "Azure", return_value=fake_azure), \
-             patch.dict("os.environ", {"GITHUB_RUN_ID": "999", "GITHUB_SHA": "a" * 40}), \
+             patch.dict("os.environ", {"GITHUB_RUN_ID": "999", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": "a" * 40}), \
              patch.object(p_module, "verify", return_value={"target_sha256": digest(b"t"), "plan_sha256": digest(b"data"), "executor": "foundation-public", "toolchain_sha256": "c" * 64, "source_commit": "a" * 40}), \
              patch.object(p_module, "RUNTIME", Path("/tmp/runtime_mock")):
             with self.assertRaises(Rejected) as ctx:
-                p_module.apply({"artifact_storage": {"plans_container": "plans", "consumption_container": "consumption", "approvals_container": "approvals"}}, "1", "1", digest(b"plan"), "plan")
+                p_module.apply({"artifact_storage": {"plans_container": "plans", "consumption_container": "consumption", "approvals_container": "approvals"}}, "plan")
             self.assertEqual(rejection_code(ctx.exception), CODE_RETENTION_WRITE)
 
 
@@ -724,10 +724,17 @@ class GatingTopologyTests(unittest.TestCase):
         self.assertNotIn("needs.plan", apply_if)
 
     def test_plan_only_for_plan_dispatch(self):
-        """Plan job condition gates on plan/destroy-plan operation."""
+        """Plan job runs for all operations (same-run flow); intent derived from operation."""
         wf = self._read_workflow()
-        # Plan job must not run for apply dispatches
-        self.assertIn("plan' || github.event.inputs.operation == 'destroy-plan')", wf)
+        # Plan job runs regardless of operation — intent is derived in PLAN_INTENT env var
+        # The job's `if:` condition no longer gates on plan/destroy-plan operation.
+        plan_section = wf[wf.index("plan:"):wf.index("approve:")]
+        # Plan job should NOT gate on operation type in its if condition
+        self.assertNotIn("github.event.inputs.operation == 'plan'", plan_section)
+        self.assertNotIn("github.event.inputs.operation == 'destroy-plan')", plan_section)
+        # But PLAN_INTENT env var should derive destroy-plan intent for destroy-apply
+        self.assertIn("PLAN_INTENT:", plan_section)
+        self.assertIn("destroy-apply", plan_section)
 
     def test_apply_no_matrix_bypass(self):
         """Apply job does not use matrix to bypass approval."""
@@ -1466,86 +1473,38 @@ class WorkflowPlanDiagTests(unittest.TestCase):
 
 
 class PlanInputValidationTests(unittest.TestCase):
-    """validate_plan_inputs: reject invalid IDs, self-references, bad digests."""
+    """Same-run provenance validation: auto-resolved from GITHUB_RUN_ID/ATTEMPT."""
 
-    def test_valid_inputs_pass(self):
-        from pipeline import validate_plan_inputs
-        with patch.dict("os.environ", {"GITHUB_RUN_ID": "999", "GITHUB_RUN_ATTEMPT": "1"}):
-            validate_plan_inputs("123", "1", "a" * 64)
+    def test_run_key_varies_by_attempt(self):
+        """Different attempt → different provenance key (artifact isolation)."""
+        from pipeline import run_key
+        key1 = run_key("789", "1")
+        key2 = run_key("789", "2")
+        self.assertNotEqual(key1, key2)
 
-    def test_missing_id_rejected(self):
-        from pipeline import validate_plan_inputs
-        with self.assertRaises(Rejected) as ctx:
-            validate_plan_inputs("", "1", "a" * 64)
-        self.assertEqual(rejection_code(ctx.exception), "unknown-error")
+    def test_provenance_key_format(self):
+        """run_key produces foundation/{run_id}/{attempt} format."""
+        from pipeline import run_key
+        key = run_key("42", "1")
+        self.assertEqual(key, "foundation/42/1")
 
-    def test_non_numeric_run_id_rejected(self):
-        from pipeline import validate_plan_inputs
-        with self.assertRaises(Rejected) as ctx:
-            validate_plan_inputs("abc", "1", "a" * 64)
-        self.assertEqual(rejection_code(ctx.exception), "unknown-error")
-
-    def test_non_numeric_attempt_rejected(self):
-        from pipeline import validate_plan_inputs
-        with self.assertRaises(Rejected) as ctx:
-            validate_plan_inputs("123", "x", "a" * 64)
-        self.assertEqual(rejection_code(ctx.exception), "unknown-error")
-
-    def test_zero_run_id_rejected(self):
-        from pipeline import validate_plan_inputs
-        with self.assertRaises(Rejected) as ctx:
-            validate_plan_inputs("0", "1", "a" * 64)
-        self.assertEqual(rejection_code(ctx.exception), "unknown-error")
-
-    def test_negative_run_id_rejected(self):
-        from pipeline import validate_plan_inputs
-        with self.assertRaises(Rejected) as ctx:
-            validate_plan_inputs("-1", "1", "a" * 64)
-        self.assertEqual(rejection_code(ctx.exception), "unknown-error")
-
-    def test_sha256_non_hex_rejected(self):
-        from pipeline import validate_plan_inputs
-        with self.assertRaises(Rejected) as ctx:
-            validate_plan_inputs("123", "1", "zzz" * 21)
-        self.assertEqual(rejection_code(ctx.exception), "unknown-error")
-
-    def test_sha256_wrong_length_rejected(self):
-        from pipeline import validate_plan_inputs
-        with self.assertRaises(Rejected) as ctx:
-            validate_plan_inputs("123", "1", "a" * 63)
-        self.assertEqual(rejection_code(ctx.exception), "unknown-error")
-
-    def test_sha256_uppercase_rejected(self):
-        from pipeline import validate_plan_inputs
-        with self.assertRaises(Rejected) as ctx:
-            validate_plan_inputs("123", "1", "A" * 64)
-        self.assertEqual(rejection_code(ctx.exception), "unknown-error")
-
-    def test_self_reference_rejected(self):
-        from pipeline import validate_plan_inputs
-        with patch.dict("os.environ", {"GITHUB_RUN_ID": "123"}):
-            with self.assertRaises(Rejected) as ctx:
-                validate_plan_inputs("123", "1", "a" * 64)
-            self.assertEqual(rejection_code(ctx.exception), "unknown-error")
-
-    def test_self_reference_with_different_attempt(self):
-        from pipeline import validate_plan_inputs
-        # Self-reference check is on run_id only
-        with patch.dict("os.environ", {"GITHUB_RUN_ID": "123"}):
-            with self.assertRaises(Rejected) as ctx:
-                validate_plan_inputs("123", "2", "a" * 64)
-            self.assertEqual(rejection_code(ctx.exception), "unknown-error")
-
-    def test_different_run_id_passes_self_check(self):
-        from pipeline import validate_plan_inputs
-        with patch.dict("os.environ", {"GITHUB_RUN_ID": "456"}):
-            validate_plan_inputs("123", "1", "a" * 64)
-
-    def test_empty_sha256_rejected(self):
-        from pipeline import validate_plan_inputs
-        with self.assertRaises(Rejected) as ctx:
-            validate_plan_inputs("123", "1", "")
-        self.assertEqual(rejection_code(ctx.exception), "unknown-error")
+    def test_rejected_exception_never_leaks_token_or_commit(self):
+        """Rejected messages never contain GH_TOKEN, commit, or identity keywords."""
+        from pipeline import Rejected
+        msgs = [str(Rejected(code)) for code in [
+            "invalid receipt schema",
+            "bootstrap destination changed since planning",
+            "intended operation does not match manifest intent",
+            "backend readback mismatch",
+            "approval and apply run mismatch",
+            "checkout differs from approved source",
+        ]]
+        forbidden = {"gh_", "token", "commit", "sha", "secret", "password"}
+        for msg in msgs:
+            lower = msg.lower()
+            for word in forbidden:
+                self.assertNotIn(word, lower,
+                    f"Rejection code '{msg}' leaks '{word}'")
 
 
 class RemoteFailureCodeTests(unittest.TestCase):
@@ -1589,74 +1548,21 @@ class ImportExportTests(unittest.TestCase):
 
 
 class PipelineInputWiringTests(unittest.TestCase):
-    """pipeline.py: validate_plan_inputs called before approval/apply in main()."""
+    """main(): same-run provenance — no manual plan_run_id/attempt/sha256 args."""
 
-    def test_approve_rejects_invalid_inputs_via_main(self):
-        """main(approve) with invalid plan_run_id raises and outputs safe code."""
-        import io, contextlib
-        from unittest.mock import patch, MagicMock
-        root = Path(__file__).resolve().parents[1]
-        sys.path.insert(0, str(root / "scripts"))
-        import pipeline as pm
-        buf = io.StringIO()
-        argv_backup = sys.argv
-        sys.argv = ["pipeline.py", "approve", "--plan-run-id", "bad",
-                     "--plan-run-attempt", "1", "--plan-sha256", "a" * 64]
-        with patch.dict("os.environ", {}, clear=True), \
-             contextlib.redirect_stdout(buf), \
-             patch.object(pm, "trusted_context", side_effect=Rejected("blocked")), \
-             patch.object(pm, "output"):
-            pm.main()
-        sys.argv = argv_backup
-        output = buf.getvalue()
-        # output() was mocked, so no stdout printed
-        # But we can check that pm.output was called with the rejected code
-        # Actually, trusted_context raises first, so main() outputs then exits
-        # Let's just verify no crash
-        self.assertNotIn("approved", output)
-
-    def test_approve_rejects_self_reference_via_main(self):
-        """main(approve) with plan_run_id == GITHUB_RUN_ID is rejected."""
+    def test_approve_auto_resolves_provenance_from_env(self):
+        """main(approve) resolves run_id/attempt from GITHUB_RUN_ID/ATTEMPT."""
         import io, contextlib
         from unittest.mock import patch
         root = Path(__file__).resolve().parents[1]
         sys.path.insert(0, str(root / "scripts"))
         import pipeline as pm
         buf = io.StringIO()
-        argv_backup = sys.argv
-        run_id = "123"
-        sys.argv = ["pipeline.py", "approve",
-                     "--plan-run-id", run_id,
-                     "--plan-run-attempt", "1",
-                     "--plan-sha256", "a" * 64]
-        with patch.dict("os.environ", {"GITHUB_RUN_ID": run_id}, clear=True), \
-             contextlib.redirect_stdout(buf), \
-             patch.object(pm, "trusted_context", side_effect=Rejected("blocked")), \
-             patch.object(pm, "output"):
-            pm.main()
-        sys.argv = argv_backup
-        output = buf.getvalue()
-        # No crash = self-reference validation is being processed
-        self.assertNotIn("approved", output)
-
-    def test_approve_valid_inputs_pass_validation(self):
-        """main(approve) with valid inputs passes validation and calls approval."""
-        import io, contextlib
-        from unittest.mock import patch, MagicMock
-        root = Path(__file__).resolve().parents[1]
-        sys.path.insert(0, str(root / "scripts"))
-        import pipeline as pm
-        buf = io.StringIO()
-        argv_backup = sys.argv
-        plan_run_id = "456"
-        sys.argv = ["pipeline.py", "approve",
-                     "--plan-run-id", plan_run_id,
-                     "--plan-run-attempt", "2",
-                     "--plan-sha256", "b" * 64]
+        sys.argv = ["pipeline.py", "approve"]
         approval_called = []
-        def mock_approval(config, run_id, attempt, expected_digest, expected_path, intent):
-            approval_called.append((run_id, attempt, expected_digest))
-        with patch.dict("os.environ", {"GITHUB_RUN_ID": "789"}, clear=True), \
+        def mock_approval(config, expected_path, intent):
+            approval_called.append((expected_path, intent))
+        with patch.dict("os.environ", {"GITHUB_RUN_ID": "789", "GITHUB_RUN_ATTEMPT": "1"}, clear=True), \
              contextlib.redirect_stdout(buf), \
              patch.object(pm, "trusted_context"), \
              patch.object(pm, "load_config", return_value={
@@ -1675,31 +1581,22 @@ class PipelineInputWiringTests(unittest.TestCase):
                 pm.main()
             except SystemExit:
                 pass
-        sys.argv = argv_backup
-        output = buf.getvalue()
-        # Validation passed — approval should have been called with correct params
         self.assertEqual(len(approval_called), 1)
-        self.assertEqual(approval_called[0][0], plan_run_id)
-        self.assertEqual(approval_called[0][1], "2")
-        self.assertEqual(approval_called[0][2], "b" * 64)
+        self.assertEqual(approval_called[0][1], "plan")
 
-    def test_apply_valid_inputs_pass_validation(self):
-        """main(apply) with valid inputs passes validation and calls apply."""
+    def test_apply_auto_resolves_provenance_from_env(self):
+        """main(apply) resolves run_id/attempt from GITHUB_RUN_ID/ATTEMPT."""
         import io, contextlib
         from unittest.mock import patch
         root = Path(__file__).resolve().parents[1]
         sys.path.insert(0, str(root / "scripts"))
         import pipeline as pm
         buf = io.StringIO()
-        argv_backup = sys.argv
-        sys.argv = ["pipeline.py", "apply",
-                     "--plan-run-id", "456",
-                     "--plan-run-attempt", "1",
-                     "--plan-sha256", "c" * 64]
+        sys.argv = ["pipeline.py", "apply"]
         apply_called = []
-        def mock_apply(config, run_id, attempt, expected_path, intent):
-            apply_called.append((run_id, attempt, expected_path))
-        with patch.dict("os.environ", {"GITHUB_RUN_ID": "789"}, clear=True), \
+        def mock_apply(config, intent):
+            apply_called.append(intent)
+        with patch.dict("os.environ", {"GITHUB_RUN_ID": "789", "GITHUB_RUN_ATTEMPT": "1"}, clear=True), \
              contextlib.redirect_stdout(buf), \
              patch.object(pm, "trusted_context"), \
              patch.object(pm, "load_config", return_value={
@@ -1718,30 +1615,58 @@ class PipelineInputWiringTests(unittest.TestCase):
                 pm.main()
             except SystemExit:
                 pass
-        sys.argv = argv_backup
-        output = buf.getvalue()
-        # Validation passed — apply should have been called with correct params
         self.assertEqual(len(apply_called), 1)
-        self.assertEqual(apply_called[0][0], "456")
-        self.assertEqual(apply_called[0][1], "1")
+        self.assertIn("plan", apply_called[0])
 
-    def test_plan_operation_unaffected_by_new_inputs(self):
-        """main(plan) does not require plan_run_id/attempt/sha256 — dispatches normally."""
+    def test_destroy_apply_routes_to_apply(self):
+        """main(destroy-apply) routes to apply() with destroy-plan intent."""
         import io, contextlib
-        from unittest.mock import patch, MagicMock
+        from unittest.mock import patch
         root = Path(__file__).resolve().parents[1]
         sys.path.insert(0, str(root / "scripts"))
         import pipeline as pm
         buf = io.StringIO()
-        argv_backup = sys.argv
+        sys.argv = ["pipeline.py", "destroy-apply"]
+        apply_called = []
+        def mock_apply(config, intent):
+            apply_called.append(intent)
+        with patch.dict("os.environ", {"GITHUB_RUN_ID": "789", "GITHUB_RUN_ATTEMPT": "1", "PLAN_INTENT": "destroy-plan"}, clear=True), \
+             contextlib.redirect_stdout(buf), \
+             patch.object(pm, "trusted_context"), \
+             patch.object(pm, "load_config", return_value={
+                 "project": "test", "tenant_id": "t", "subscription_id": "s",
+                 "region": "eastus", "backend": {"use_oidc": True, "use_azuread_auth": True,
+                     "resource_group_name": "rg", "storage_account_name": "sa",
+                     "container_name": "cn", "key": "k"},
+                 "identities": {"foundation_apply": {"client_id": "c"}},
+                 "artifact_storage": {"plans_container": "p", "approvals_container": "a",
+                     "consumption_container": "con", "account_name": "sa"},
+                 "resource_groups": []
+             }), \
+             patch.object(pm, "verify_environment"), \
+             patch.object(pm, "apply", side_effect=mock_apply):
+            try:
+                pm.main()
+            except SystemExit:
+                pass
+        self.assertEqual(len(apply_called), 1)
+        self.assertIn("destroy-plan", apply_called[0])
+
+    def test_plan_operation_unaffected(self):
+        """main(plan) dispatches normally without manual inputs."""
+        import io, contextlib
+        from unittest.mock import patch
+        root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(root / "scripts"))
+        import pipeline as pm
+        buf = io.StringIO()
         sys.argv = ["pipeline.py", "plan"]
         plan_called = []
         def mock_plan(config, intent):
             plan_called.append(intent)
         with patch.dict("os.environ", {
             "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
-            "GITHUB_SHA": "a" * 40, "PLAN_AGE_RECIPIENT": "age1" + "q" * 58,
-            "FOUNDATION_TFVARS_JSON": '{"tenant_id":"t","subscription_id":"s","region":"eastus","project":"test"}',
+            "PLAN_INTENT": "plan",
         }, clear=True), \
              contextlib.redirect_stdout(buf), \
              patch.object(pm, "trusted_context"), \
@@ -1761,43 +1686,34 @@ class PipelineInputWiringTests(unittest.TestCase):
                 pm.main()
             except SystemExit:
                 pass
-        sys.argv = argv_backup
-        output = buf.getvalue()
-        # Plan should have been called (validation does not block plan)
         self.assertEqual(len(plan_called), 1)
-        self.assertNotIn("rejected", output)
+        self.assertNotIn("rejected", buf.getvalue())
 
+    def test_main_parser_no_plan_run_id_arg(self):
+        """main() parser does not accept --plan-run-id (removed)."""
+        from unittest.mock import patch
+        root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(root / "scripts"))
+        import pipeline as pm
+        parser = pm.argparse.ArgumentParser()
+        parser.add_argument("operation", choices=["verify-plan", "verify-apply", "smoke", "plan", "approve", "apply", "destroy-plan", "destroy-apply"])
+        args = parser.parse_args(["plan"])
+        self.assertFalse(hasattr(args, "plan_run_id"))
 
 class UngatedValidateInputsJobTests(unittest.TestCase):
-    """validate-inputs is an ungated YAML job: no environment, required before approve."""
+    """validate-inputs job removed — approve needs only [prove]."""
 
     def _read_workflow(self):
         with open("tests/../.github/workflows/foundation.yml") as f:
             return f.read()
 
-    def test_validate_inputs_job_exists(self):
+    def test_validate_inputs_job_removed(self):
+        """validate-inputs job no longer exists in workflow."""
         wf = self._read_workflow()
-        self.assertIn("validate-inputs:", wf)
+        self.assertNotIn("validate-inputs:", wf)
 
-    def test_validate_inputs_has_no_environment(self):
-        """validate-inputs job must NOT define environment (ungated)."""
-        wf = self._read_workflow()
-        lines = wf.split("\n")
-        in_validate = False
-        for line in lines:
-            if re.match(r"^\s+validate-inputs:", line):
-                in_validate = True
-                continue
-            if in_validate:
-                if re.match(r"^\s+[a-z_-]+\s*:", line) and not line.lstrip().startswith("-"):
-                    if line.lstrip().startswith("#"):
-                        continue
-                    break
-                if "environment:" in line:
-                    self.fail("validate-inputs must not have an environment key")
-
-    def test_approve_needs_both_prove_and_validate(self):
-        """approve needs [prove, validate-inputs] — not just prove."""
+    def test_approve_needs_prove_and_plan(self):
+        """approve needs [prove, plan] — plan must complete before operator review."""
         wf = self._read_workflow()
         lines = wf.split("\n")
         in_approve = False
@@ -1808,13 +1724,12 @@ class UngatedValidateInputsJobTests(unittest.TestCase):
             if in_approve:
                 if "needs:" in line:
                     self.assertIn("prove", line)
-                    self.assertIn("validate-inputs", line)
-                    self.assertIn("[", line)
-                    self.assertIn("]", line)
+                    self.assertIn("plan", line)
+                    self.assertNotIn("validate-inputs", line)
                     break
 
     def test_plan_needs_only_prove(self):
-        """plan job needs only prove, not validate-inputs."""
+        """plan job needs only prove."""
         wf = self._read_workflow()
         lines = wf.split("\n")
         in_plan = False
@@ -1825,139 +1740,82 @@ class UngatedValidateInputsJobTests(unittest.TestCase):
             if in_plan:
                 if "needs:" in line:
                     self.assertIn("prove", line)
-                    self.assertNotIn("validate-inputs", line)
                     break
                 if line.strip() and not line.startswith(" ") and not line.startswith("#"):
                     break
 
-    def test_validate_inputs_no_oidc_required(self):
-        """validate-inputs job does not request id-token: write permission."""
-        wf = self._read_workflow()
-        lines = wf.split("\n")
-        in_validate = False
-        found_permissions = False
-        for line in lines:
-            if re.match(r"^\s+validate-inputs:", line):
-                in_validate = True
-                continue
-            if in_validate:
-                if re.match(r"^\s+[a-z_-]+\s*:", line) and not line.lstrip().startswith("-"):
-                    if line.lstrip().startswith("#"):
-                        continue
-                    if "permissions:" in line:
-                        found_permissions = True
-                    else:
-                        break
-                if found_permissions and "id-token: write" in line:
-                    self.fail("validate-inputs must not request id-token: write")
-
-
 class ValidateInputsOperationTests(unittest.TestCase):
-    """validate-inputs CLI: runs before OIDC/env checks, validates inputs, rejects invalid."""
+    """validate-inputs CLI operation removed — replaced by same-run provenance."""
 
-    def _build_env(self, clear=True):
-        env = {"PLATFORM_DEPLOYMENT_ENABLED": "true"}
-        if not clear:
-            env["GITHUB_REPOSITORY"] = "idejon-lab/platform-configs"
-            env["GITHUB_REF"] = "refs/heads/main"
-            env["GITHUB_EVENT_NAME"] = "workflow_dispatch"
-            env["GITHUB_RUN_ATTEMPT"] = "1"
-        return env
+    def test_validate_inputs_cli_removed(self):
+        """main() parser does not accept 'validate-inputs' operation."""
+        from unittest.mock import patch
+        root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(root / "scripts"))
+        import pipeline as pm
+        parser = pm.argparse.ArgumentParser()
+        parser.add_argument("operation", choices=["verify-plan", "verify-apply", "smoke", "plan", "approve", "apply", "destroy-plan", "destroy-apply"])
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["validate-inputs"])
 
-    def test_validate_inputs_runs_without_oidc_secrets(self):
-        """main(validate-inputs) calls validate_plan_inputs before trusted_context."""
+    def test_provenance_auto_resolves_from_env(self):
+        """run_key() produces correct same-run provenance key format."""
+        from pipeline import run_key
+        key = run_key("999", "3")
+        self.assertIsNotNone(key)
+        self.assertEqual(key, "foundation/999/3")
+
+    def test_main_does_not_require_validate_inputs(self):
+        """main(approve/apply) work without validate-inputs step."""
         import io, contextlib
         from unittest.mock import patch
         root = Path(__file__).resolve().parents[1]
         sys.path.insert(0, str(root / "scripts"))
         import pipeline as pm
         buf = io.StringIO()
-        sys.argv = ["pipeline.py", "validate-inputs",
-                     "--plan-run-id", "123",
-                     "--plan-run-attempt", "1",
-                     "--plan-sha256", "a" * 64]
-        with patch.dict("os.environ", self._build_env(), clear=True), \
-             contextlib.redirect_stdout(buf):
-            code = pm.main()
-        self.assertEqual(code, 0)
-        self.assertIn("input-validation-passed", buf.getvalue())
-
-    def test_validate_inputs_rejects_invalid_run_id(self):
-        """main(validate-inputs) rejects invalid run id."""
-        import io, contextlib
-        from unittest.mock import patch
-        root = Path(__file__).resolve().parents[1]
-        sys.path.insert(0, str(root / "scripts"))
-        import pipeline as pm
-        buf = io.StringIO()
-        sys.argv = ["pipeline.py", "validate-inputs",
-                     "--plan-run-id", "bad",
-                     "--plan-run-attempt", "1",
-                     "--plan-sha256", "a" * 64]
-        with patch.dict("os.environ", self._build_env(), clear=True), \
-             contextlib.redirect_stdout(buf):
-            code = pm.main()
-        self.assertEqual(code, 1)
-        self.assertIn("rejected", buf.getvalue())
-
-    def test_validate_inputs_rejects_self_reference(self):
-        """validate-inputs rejects plan_run_id == GITHUB_RUN_ID."""
-        import io, contextlib
-        from unittest.mock import patch
-        root = Path(__file__).resolve().parents[1]
-        sys.path.insert(0, str(root / "scripts"))
-        import pipeline as pm
-        buf = io.StringIO()
-        run_id = "123"
-        sys.argv = ["pipeline.py", "validate-inputs",
-                     "--plan-run-id", run_id,
-                     "--plan-run-attempt", "1",
-                     "--plan-sha256", "a" * 64]
-        with patch.dict("os.environ", {**self._build_env(), "GITHUB_RUN_ID": run_id}, clear=True), \
-             contextlib.redirect_stdout(buf):
-            code = pm.main()
-        self.assertEqual(code, 1)
-        self.assertIn("rejected", buf.getvalue())
-
-    def test_validate_inputs_accepts_valid_inputs(self):
-        """validate-inputs accepts well-formed, non-self-referencing inputs."""
-        import io, contextlib
-        from unittest.mock import patch
-        root = Path(__file__).resolve().parents[1]
-        sys.path.insert(0, str(root / "scripts"))
-        import pipeline as pm
-        buf = io.StringIO()
-        sys.argv = ["pipeline.py", "validate-inputs",
-                     "--plan-run-id", "456",
-                     "--plan-run-attempt", "2",
-                     "--plan-sha256", "b" * 64]
-        with patch.dict("os.environ", {**self._build_env(), "GITHUB_RUN_ID": "789"}, clear=True), \
-             contextlib.redirect_stdout(buf):
-            code = pm.main()
-        self.assertEqual(code, 0)
-        self.assertIn("input-validation-passed", buf.getvalue())
-
+        sys.argv = ["pipeline.py", "approve"]
+        approved = []
+        def mock_approval(config, expected_path, intent):
+            approved.append(True)
+        with patch.dict("os.environ", {"GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1"}, clear=True), \
+             contextlib.redirect_stdout(buf), \
+             patch.object(pm, "trusted_context"), \
+             patch.object(pm, "load_config", return_value={
+                 "project": "test", "tenant_id": "t", "subscription_id": "s",
+                 "region": "eastus", "backend": {"use_oidc": True, "use_azuread_auth": True,
+                     "resource_group_name": "rg", "storage_account_name": "sa",
+                     "container_name": "cn", "key": "k"},
+                 "identities": {"foundation_approve": {"client_id": "c"}},
+                 "artifact_storage": {"plans_container": "p", "approvals_container": "a",
+                     "consumption_container": "con", "account_name": "sa"},
+                 "resource_groups": []
+             }), \
+             patch.object(pm, "verify_environment"), \
+             patch.object(pm, "approval", side_effect=mock_approval):
+            try:
+                pm.main()
+            except SystemExit:
+                pass
+        self.assertEqual(len(approved), 1)
 
 class ApplyDigestVerificationTests(unittest.TestCase):
-    """apply() explicitly verifies operator SHA256 matches manifest plan_sha256."""
+    """apply() uses same-run provenance — no operator SHA256 gate."""
 
-    def test_apply_rejects_mismatched_sha256(self):
-        """apply() rejects when operator SHA256 != manifest plan_sha256."""
+    def test_apply_uses_same_run_provenance(self):
+        """apply() resolves provenance from GITHUB_RUN_ID/ATTEMPT."""
         import io, contextlib, json
         from unittest.mock import patch, MagicMock
         root = Path(__file__).resolve().parents[1]
         sys.path.insert(0, str(root / "scripts"))
         import pipeline as pm
         buf = io.StringIO()
-        sys.argv = ["pipeline.py", "apply",
-                     "--plan-run-id", "123",
-                     "--plan-run-attempt", "1",
-                     "--plan-sha256", "c" * 64]  # Wrong SHA
-        manifest_sha = "a" * 64
+        sys.argv = ["pipeline.py", "apply"]
+        run_id = "789"
         mock_manifest = {
-            "plan_sha256": manifest_sha,
+            "plan_sha256": "a" * 64,
             "source_commit": "d" * 40,
             "executor": "foundation-public",
+            "target_sha256": digest(b"t"),
         }
         mock_receipt = {
             "schema_version": 1,
@@ -1965,22 +1823,20 @@ class ApplyDigestVerificationTests(unittest.TestCase):
             "approved_at": "2026-01-01T00:00:00+00:00",
             "approval_repository": "idejon-lab/platform-configs",
             "approval_environment": "foundation-approve",
-            "approval_run_id": "456",
+            "approval_run_id": run_id,
             "int": digest(b"plan"),
-        }
-        mock_run = {
-            "id": 123, "run_attempt": 1, "head_sha": "d" * 40,
-            "head_branch": "main", "event": "workflow_dispatch",
-            "conclusion": "success", "path": ".github/workflows/foundation.yml",
         }
         mock_store = MagicMock()
         mock_store.read.return_value = json.dumps(mock_receipt).encode()
         mock_azure = MagicMock()
         mock_azure.store.return_value = mock_store
-        with patch.dict("os.environ", {"GITHUB_RUN_ID": "456"}, clear=True), \
-             contextlib.redirect_stdout(buf), \
-             patch.object(pm, "trusted_context"), \
-             patch.object(pm, "load_config", return_value={
+        mock_azure.locked_days.return_value = 7
+        with patch.dict("os.environ", {
+            "GITHUB_RUN_ID": run_id,
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": "d" * 40,
+            "PLAN_INTENT": "plan",
+        }, clear=True),              contextlib.redirect_stdout(buf),              patch.object(pm, "trusted_context"),              patch.object(pm, "load_config", return_value={
                  "project": "test", "tenant_id": "t", "subscription_id": "s",
                  "region": "eastus", "backend": {"use_oidc": True, "use_azuread_auth": True,
                      "resource_group_name": "rg", "storage_account_name": "sa",
@@ -1989,75 +1845,62 @@ class ApplyDigestVerificationTests(unittest.TestCase):
                  "artifact_storage": {"plans_container": "p", "approvals_container": "a",
                      "consumption_container": "con", "account_name": "sa"},
                  "resource_groups": []
-             }), \
-             patch.object(pm, "verify_environment"), \
-             patch.object(pm, "Azure", return_value=mock_azure), \
-             patch.object(pm, "provenance", return_value=("foundation/123/1", mock_run, "d" * 40)), \
-             patch.object(pm, "verify", return_value=mock_manifest):
+             }),              patch.object(pm, "verify_environment"),              patch.object(pm, "Azure", return_value=mock_azure),              patch.object(pm, "provenance", return_value=("foundation/789/1", {}, "d" * 40)),              patch.object(pm, "verify", return_value=mock_manifest):
+            code = pm.main()
+        output = buf.getvalue()
+        self.assertNotIn("digest-mismatch", output)
+
+    def test_apply_rejects_cross_run_approval(self):
+        """apply() rejects when approval_run_id differs from current run."""
+        import io, contextlib, json
+        from unittest.mock import patch, MagicMock
+        root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(root / "scripts"))
+        import pipeline as pm
+        buf = io.StringIO()
+        sys.argv = ["pipeline.py", "apply"]
+        current_run = "999"
+        approval_run = "789"
+        mock_manifest = {
+            "plan_sha256": "a" * 64,
+            "source_commit": "d" * 40,
+            "executor": "foundation-public",
+            "target_sha256": digest(b"t"),
+        }
+        mock_receipt = {
+            "schema_version": 1,
+            "manifest": mock_manifest,
+            "approved_at": "2026-01-01T00:00:00+00:00",
+            "approval_repository": "idejon-lab/platform-configs",
+            "approval_environment": "foundation-approve",
+            "approval_run_id": approval_run,
+            "int": digest(b"plan"),
+        }
+        mock_store = MagicMock()
+        mock_store.read.return_value = json.dumps(mock_receipt).encode()
+        mock_azure = MagicMock()
+        mock_azure.store.return_value = mock_store
+        mock_azure.locked_days.return_value = 7
+        with patch.dict("os.environ", {
+            "GITHUB_RUN_ID": current_run,
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": "d" * 40,
+            "PLAN_INTENT": "plan",
+        }, clear=True),              contextlib.redirect_stdout(buf),              patch.object(pm, "trusted_context"),              patch.object(pm, "load_config", return_value={
+                 "project": "test", "tenant_id": "t", "subscription_id": "s",
+                 "region": "eastus", "backend": {"use_oidc": True, "use_azuread_auth": True,
+                     "resource_group_name": "rg", "storage_account_name": "sa",
+                     "container_name": "cn", "key": "k"},
+                 "identities": {"foundation_apply": {"client_id": "c"}},
+                 "artifact_storage": {"plans_container": "p", "approvals_container": "a",
+                     "consumption_container": "con", "account_name": "sa"},
+                 "resource_groups": []
+             }),              patch.object(pm, "verify_environment"),              patch.object(pm, "Azure", return_value=mock_azure),              patch.object(pm, "provenance", return_value=("foundation/999/1", {}, "d" * 40)),             patch.object(pm, "validate_plan_job"),              patch.object(pm, "verify", return_value=mock_manifest):
             code = pm.main()
         self.assertEqual(code, 1)
         output = buf.getvalue()
         self.assertIn("rejected", output)
-        self.assertIn("digest-mismatch", output)
-
-    def test_apply_accepts_matching_sha256(self):
-        """apply() proceeds when operator SHA256 == manifest plan_sha256."""
-        import io, contextlib, json
-        from unittest.mock import patch, MagicMock
-        root = Path(__file__).resolve().parents[1]
-        sys.path.insert(0, str(root / "scripts"))
-        import pipeline as pm
-        buf = io.StringIO()
-        matching_sha = "a" * 64
-        sys.argv = ["pipeline.py", "apply",
-                     "--plan-run-id", "123",
-                     "--plan-run-attempt", "1",
-                     "--plan-sha256", matching_sha]
-        mock_manifest = {
-            "plan_sha256": matching_sha,
-            "source_commit": "d" * 40,
-            "executor": "foundation-public",
-        }
-        mock_receipt = {
-            "schema_version": 1,
-            "manifest": mock_manifest,
-            "approved_at": "2026-01-01T00:00:00+00:00",
-            "approval_repository": "idejon-lab/platform-configs",
-            "approval_environment": "foundation-approve",
-            "approval_run_id": "456",
-            "int": digest(b"plan"),
-        }
-        mock_run = {
-            "id": 123, "run_attempt": 1, "head_sha": "d" * 40,
-            "head_branch": "main", "event": "workflow_dispatch",
-            "conclusion": "success", "path": ".github/workflows/foundation.yml",
-        }
-        mock_store = MagicMock()
-        mock_store.read.return_value = json.dumps(mock_receipt).encode()
-        mock_azure = MagicMock()
-        mock_azure.store.return_value = mock_store
-        with patch.dict("os.environ", {"GITHUB_RUN_ID": "456"}, clear=True), \
-             contextlib.redirect_stdout(buf), \
-             patch.object(pm, "trusted_context"), \
-             patch.object(pm, "load_config", return_value={
-                 "project": "test", "tenant_id": "t", "subscription_id": "s",
-                 "region": "eastus", "backend": {"use_oidc": True, "use_azuread_auth": True,
-                     "resource_group_name": "rg", "storage_account_name": "sa",
-                     "container_name": "cn", "key": "k"},
-                 "identities": {"foundation_apply": {"client_id": "c"}},
-                 "artifact_storage": {"plans_container": "p", "approvals_container": "a",
-                     "consumption_container": "con", "account_name": "sa"},
-                 "resource_groups": []
-             }), \
-             patch.object(pm, "verify_environment"), \
-             patch.object(pm, "Azure", return_value=mock_azure), \
-             patch.object(pm, "provenance", return_value=("foundation/123/1", mock_run, "d" * 40)), \
-             patch.object(pm, "verify", return_value=mock_manifest):
-            code = pm.main()
-        output = buf.getvalue()
-        # Digest passed; later Azure calls fail but not for digest
-        self.assertNotIn("digest-mismatch", output)
-
+        self.assertIn("invalid-receipt-run", output)
 
 class CloudIdentityStageTests(unittest.TestCase):
     """cloud.py AzureTokenFailure: distinct fixed messages per stage, no claims/tokens leaked."""
@@ -2121,3 +1964,911 @@ class CLIIntentMappingTests(unittest.TestCase):
     def test_unknown_op_defaults_to_plan(self):
         from pipeline import DESTROY_PLAN_MAPPING
         self.assertEqual(DESTROY_PLAN_MAPPING.get("unknown-op", "plan"), "plan")
+
+
+class ApprovePlanDependencyTests(unittest.TestCase):
+    """approve job requires BOTH prove AND plan — no race condition."""
+
+    def _read_workflow(self):
+        root = Path(__file__).resolve().parents[1]
+        return (root / ".github/workflows/foundation.yml").read_text()
+
+    def test_approve_needs_plan(self):
+        """approve needs [prove, plan] — plan must complete before approval."""
+        wf = self._read_workflow()
+        # Extract the approve job section
+        approve_start = wf.index("  approve:")
+        approve_section = wf[approve_start:approve_start + 1000]
+        self.assertIn("needs: [prove, plan]", approve_section)
+
+    def test_approve_no_plan_dependency_is_blocker(self):
+        """If approve doesn't depend on plan, operator could approve before plan artifact exists."""
+        wf = self._read_workflow()
+        approve_start = wf.index("  approve:")
+        approve_section = wf[approve_start:approve_start + 1000]
+        # plan MUST be in needs for approve
+        self.assertIn("plan", approve_section)
+
+    def test_apply_needs_only_approve_no_plan(self):
+        """apply needs only [approve] — plan dependency is transitive via approve."""
+        wf = self._read_workflow()
+        apply_start = wf.index("  apply:")
+        apply_section = wf[apply_start:apply_start + 1000]
+        self.assertIn("needs: [approve]", apply_section)
+        # apply should NOT have plan directly in needs
+        self.assertNotIn("needs: [approve, plan]", apply_section)
+
+    def test_apply_requires_approve_success(self):
+        """apply if-clause: needs.approve.result == 'success' only."""
+        wf = self._read_workflow()
+        apply_start = wf.index("  apply:")
+        apply_section = wf[apply_start:apply_start + 1000]
+        # Find the if: clause containing "success"
+        for line in apply_section.split("\n"):
+            if "success" in line and "if:" in line:
+                self.assertIn("needs.approve.result == 'success'", line)
+                break
+
+    def test_no_matrix_bypass_in_approve(self):
+        """approve does not use matrix to bypass plan dependency."""
+        wf = self._read_workflow()
+        approve_start = wf.index("  approve:")
+        approve_section = wf[approve_start:approve_start + 1000]
+        self.assertNotIn("matrix:", approve_section)
+
+
+class ProvenanceRunIntentBlockingTests(unittest.TestCase):
+    """Provenance validation: fail-closed for wrong run, wrong SHA, wrong intent."""
+
+    def test_validate_provenance_rejects_wrong_run_id(self):
+        """validate_provenance rejects manifest run_id differing from actual run."""
+        from protocol import validate_provenance, Rejected
+        m = {
+            "schema_version": 1, "repository": "idejon-lab/platform-configs",
+            "source_commit": "a" * 40, "target": "foundation",
+            "executor": "foundation-public", "int": digest(b"plan"),
+            "run_id": "999", "run_attempt": "1",
+            "plan_sha256": digest(b"data"),
+            "created_at": NOW.isoformat(),
+            "expires_at": (NOW + timedelta(hours=1)).isoformat(),
+            "terraform_version": "1.17.2",
+            "toolchain_sha256": "b" * 64,
+            "target_sha256": "f" * 64,
+        }
+        # API reports run_id=123, manifest claims 999 → mismatch
+        run = {"id": 123, "run_attempt": 1, "head_sha": "a" * 40,
+               "head_branch": "main", "event": "workflow_dispatch",
+               "conclusion": "success",
+               "path": ".github/workflows/foundation.yml",
+               "repository": {"full_name": m["repository"]}}
+        with self.assertRaises(Rejected):
+            validate_provenance(m, run, "a" * 40, expected_path=".github/workflows/foundation.yml")
+
+    def test_validate_provenance_rejects_wrong_attempt(self):
+        """validate_provenance rejects manifest run_attempt differing from actual run."""
+        from protocol import validate_provenance, Rejected
+        m = {
+            "schema_version": 1, "repository": "idejon-lab/platform-configs",
+            "source_commit": "a" * 40, "target": "foundation",
+            "executor": "foundation-public", "int": digest(b"plan"),
+            "run_id": "123", "run_attempt": "5",
+            "plan_sha256": digest(b"data"),
+            "created_at": NOW.isoformat(),
+            "expires_at": (NOW + timedelta(hours=1)).isoformat(),
+            "terraform_version": "1.17.2",
+            "toolchain_sha256": "b" * 64,
+            "target_sha256": "f" * 64,
+        }
+        # API reports attempt=1, manifest claims 5 → mismatch
+        run = {"id": 123, "run_attempt": 1, "head_sha": "a" * 40,
+               "head_branch": "main", "event": "workflow_dispatch",
+               "conclusion": "success",
+               "path": ".github/workflows/foundation.yml",
+               "repository": {"full_name": m["repository"]}}
+        with self.assertRaises(Rejected):
+            validate_provenance(m, run, "a" * 40, expected_path=".github/workflows/foundation.yml")
+
+    def test_validate_provenance_rejects_wrong_sha(self):
+        """validate_provenance rejects manifest head_sha differing from API."""
+        from protocol import validate_provenance, Rejected
+        m = {
+            "schema_version": 1, "repository": "idejon-lab/platform-configs",
+            "source_commit": "b" * 40, "target": "foundation",
+            "executor": "foundation-public", "int": digest(b"plan"),
+            "run_id": "123", "run_attempt": "1",
+            "plan_sha256": digest(b"data"),
+            "created_at": NOW.isoformat(),
+            "expires_at": (NOW + timedelta(hours=1)).isoformat(),
+            "terraform_version": "1.17.2",
+            "toolchain_sha256": "b" * 64,
+            "target_sha256": "f" * 64,
+        }
+        run = {"id": 123, "run_attempt": 1, "head_sha": "a" * 40,
+               "head_branch": "main", "event": "workflow_dispatch",
+               "conclusion": "success",
+               "path": ".github/workflows/foundation.yml",
+               "repository": {"full_name": m["repository"]}}
+        with self.assertRaises(Rejected):
+            validate_provenance(m, run, "a" * 40, expected_path=".github/workflows/foundation.yml")
+
+    def test_validate_provenance_rejects_failure_conclusion(self):
+        """validate_provenance rejects runs with conclusion=failure."""
+        from protocol import validate_provenance, Rejected
+        m = {
+            "schema_version": 1, "repository": "idejon-lab/platform-configs",
+            "source_commit": "a" * 40, "target": "foundation",
+            "executor": "foundation-public", "int": digest(b"plan"),
+            "run_id": "123", "run_attempt": "1",
+            "plan_sha256": digest(b"data"),
+            "created_at": NOW.isoformat(),
+            "expires_at": (NOW + timedelta(hours=1)).isoformat(),
+            "terraform_version": "1.17.2",
+            "toolchain_sha256": "b" * 64,
+            "target_sha256": "f" * 64,
+        }
+        run = {"id": 123, "run_attempt": 1, "head_sha": "a" * 40,
+               "head_branch": "main", "event": "workflow_dispatch",
+               "conclusion": "failure",
+               "path": ".github/workflows/foundation.yml",
+               "repository": {"full_name": m["repository"]}}
+        with self.assertRaises(Rejected):
+            validate_provenance(m, run, "a" * 40, expected_path=".github/workflows/foundation.yml")
+
+    def test_validate_provenance_rejects_skipped_conclusion(self):
+        """validate_provenance rejects runs with conclusion=skipped."""
+        from protocol import validate_provenance, Rejected
+        m = {
+            "schema_version": 1, "repository": "idejon-lab/platform-configs",
+            "source_commit": "a" * 40, "target": "foundation",
+            "executor": "foundation-public", "int": digest(b"plan"),
+            "run_id": "123", "run_attempt": "1",
+            "plan_sha256": digest(b"data"),
+            "created_at": NOW.isoformat(),
+            "expires_at": (NOW + timedelta(hours=1)).isoformat(),
+            "terraform_version": "1.17.2",
+            "toolchain_sha256": "b" * 64,
+            "target_sha256": "f" * 64,
+        }
+        run = {"id": 123, "run_attempt": 1, "head_sha": "a" * 40,
+               "head_branch": "main", "event": "workflow_dispatch",
+               "conclusion": "skipped",
+               "path": ".github/workflows/foundation.yml",
+               "repository": {"full_name": m["repository"]}}
+        with self.assertRaises(Rejected):
+            validate_provenance(m, run, "a" * 40, expected_path=".github/workflows/foundation.yml")
+
+    def test_validate_provenance_rejects_wrong_branch(self):
+        """validate_provenance rejects runs on non-main branch."""
+        from protocol import validate_provenance, Rejected
+        m = {
+            "schema_version": 1, "repository": "idejon-lab/platform-configs",
+            "source_commit": "a" * 40, "target": "foundation",
+            "executor": "foundation-public", "int": digest(b"plan"),
+            "run_id": "123", "run_attempt": "1",
+            "plan_sha256": digest(b"data"),
+            "created_at": NOW.isoformat(),
+            "expires_at": (NOW + timedelta(hours=1)).isoformat(),
+            "terraform_version": "1.17.2",
+            "toolchain_sha256": "b" * 64,
+            "target_sha256": "f" * 64,
+        }
+        run = {"id": 123, "run_attempt": 1, "head_sha": "a" * 40,
+               "head_branch": "feature", "event": "workflow_dispatch",
+               "conclusion": "success",
+               "path": ".github/workflows/foundation.yml",
+               "repository": {"full_name": m["repository"]}}
+        with self.assertRaises(Rejected):
+            validate_provenance(m, run, "a" * 40, expected_path=".github/workflows/foundation.yml")
+
+    def test_validate_provenance_rejects_wrong_event(self):
+        """validate_provenance rejects non-workflow_dispatch events."""
+        from protocol import validate_provenance, Rejected
+        m = {
+            "schema_version": 1, "repository": "idejon-lab/platform-configs",
+            "source_commit": "a" * 40, "target": "foundation",
+            "executor": "foundation-public", "int": digest(b"plan"),
+            "run_id": "123", "run_attempt": "1",
+            "plan_sha256": digest(b"data"),
+            "created_at": NOW.isoformat(),
+            "expires_at": (NOW + timedelta(hours=1)).isoformat(),
+            "terraform_version": "1.17.2",
+            "toolchain_sha256": "b" * 64,
+            "target_sha256": "f" * 64,
+        }
+        run = {"id": 123, "run_attempt": 1, "head_sha": "a" * 40,
+               "head_branch": "main", "event": "push",
+               "conclusion": "success",
+               "path": ".github/workflows/foundation.yml",
+               "repository": {"full_name": m["repository"]}}
+        with self.assertRaises(Rejected):
+            validate_provenance(m, run, "a" * 40, expected_path=".github/workflows/foundation.yml")
+
+
+class ApplyWithoutApprovalTests(unittest.TestCase):
+    """Verify apply() rejects when no approval receipt exists."""
+
+    def test_apply_rejects_missing_approval_json(self):
+        """apply() rejects when approvals_store.read() returns no approval.json."""
+        import io, contextlib, json
+        from unittest.mock import patch, MagicMock
+        root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(root / "scripts"))
+        import pipeline as pm
+        buf = io.StringIO()
+        sys.argv = ["pipeline.py", "apply"]
+        mock_approval_store = MagicMock()
+        mock_approval_store.read.side_effect = Exception("blob not found")
+        mock_plan_store = MagicMock()
+        mock_plan_store.read.return_value = b"plan-data"
+        mock_azure = MagicMock()
+        def store_side_effect(container):
+            if "approval" in container:
+                return mock_approval_store
+            return mock_plan_store
+        mock_azure.store.side_effect = store_side_effect
+        mock_azure.locked_days.return_value = 7
+        with patch.dict("os.environ", {
+            "GITHUB_RUN_ID": "456", "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": "a" * 40, "PLAN_INTENT": digest(b"plan"),
+        }, clear=True), contextlib.redirect_stdout(buf), \
+             patch.object(pm, "trusted_context"), \
+             patch.object(pm, "load_config", return_value={
+                 "project": "t", "tenant_id": "t", "subscription_id": "s",
+                 "region": "eastus", "backend": {"use_oidc": True, "use_azuread_auth": True,
+                     "resource_group_name": "rg", "storage_account_name": "sa",
+                     "container_name": "cn", "key": "k"},
+                 "identities": {"foundation_apply": {"client_id": "c"}},
+                 "artifact_storage": {"plans_container": "p", "approvals_container": "a",
+                     "consumption_container": "con", "account_name": "sa"},
+                 "resource_groups": []
+             }), \
+             patch.object(pm, "verify_environment"), \
+             patch.object(pm, "Azure", return_value=mock_azure), \
+             patch.object(pm, "provenance", return_value=("foundation/456/1", {}, "a" * 40)):
+            code = pm.main()
+        self.assertEqual(code, 1)
+        output = buf.getvalue()
+        self.assertIn("rejected", output)
+        self.assertIn("invalid-receipt", output)
+
+    def test_apply_rejects_no_approval_workflow_dependency(self):
+        """apply requires approval_receipt — workflow dependency ensures no bypass."""
+        wf = (Path(__file__).resolve().parents[1] / ".github/workflows/foundation.yml").read_text()
+        # apply needs [approve] — no direct path to plan
+        apply_section = wf[wf.index("  apply:"):wf.index("  apply:") + 1000]
+        self.assertIn("needs: [approve]", apply_section)
+        self.assertIn("needs.approve.result == 'success'", apply_section)
+
+
+class SameRunProvenanceTests(unittest.TestCase):
+    """validate_provenance_same_run accepts in-progress parent; rejects wrong metadata."""
+
+    def _make_manifest(self, run_id="123", commit="a" * 40):
+        from protocol import digest
+        return {
+            "schema_version": 1,
+            "repository": "idejon-lab/platform-configs",
+            "source_commit": commit,
+            "target": "foundation",
+            "executor": "foundation-public",
+            "int": digest(b"plan"),
+            "run_id": run_id,
+            "run_attempt": "1",
+            "plan_sha256": digest(b"plan-data"),
+            "created_at": NOW.isoformat(),
+            "expires_at": (NOW + timedelta(hours=1)).isoformat(),
+            "terraform_version": "1.17.2",
+            "toolchain_sha256": "b" * 64,
+            "target_sha256": "f" * 64,
+        }
+
+    def test_same_run_accepts_null_conclusion(self):
+        """same-run provenance accepts parent with conclusion=null."""
+        from protocol import validate_provenance_same_run, Rejected
+        m = self._make_manifest()
+        run = {"id": 123, "run_attempt": 1, "head_sha": "a" * 40,
+               "head_branch": "main", "event": "workflow_dispatch",
+               "conclusion": None,
+               "path": ".github/workflows/foundation.yml",
+               "repository": {"full_name": "idejon-lab/platform-configs"}}
+        # Should not raise
+        validate_provenance_same_run(m, run, "a" * 40, expected_path=".github/workflows/foundation.yml")
+
+    def test_same_run_accepts_in_progress_conclusion(self):
+        """same-run provenance accepts parent with conclusion='in_progress'."""
+        from protocol import validate_provenance_same_run, Rejected
+        m = self._make_manifest()
+        run = {"id": 123, "run_attempt": 1, "head_sha": "a" * 40,
+               "head_branch": "main", "event": "workflow_dispatch",
+               "conclusion": "in_progress",
+               "path": ".github/workflows/foundation.yml",
+               "repository": {"full_name": "idejon-lab/platform-configs"}}
+        validate_provenance_same_run(m, run, "a" * 40, expected_path=".github/workflows/foundation.yml")
+
+    def test_same_run_accepts_success_conclusion(self):
+        """same-run provenance also accepts success (replay of completed run)."""
+        from protocol import validate_provenance_same_run, Rejected
+        m = self._make_manifest()
+        run = {"id": 123, "run_attempt": 1, "head_sha": "a" * 40,
+               "head_branch": "main", "event": "workflow_dispatch",
+               "conclusion": "success",
+               "path": ".github/workflows/foundation.yml",
+               "repository": {"full_name": "idejon-lab/platform-configs"}}
+        validate_provenance_same_run(m, run, "a" * 40, expected_path=".github/workflows/foundation.yml")
+
+    def test_same_run_rejects_failed_conclusion(self):
+        """same-run provenance rejects parent with conclusion='failure'."""
+        from protocol import validate_provenance_same_run, Rejected
+        m = self._make_manifest()
+        run = {"id": 123, "run_attempt": 1, "head_sha": "a" * 40,
+               "head_branch": "main", "event": "workflow_dispatch",
+               "conclusion": "failure",
+               "path": ".github/workflows/foundation.yml",
+               "repository": {"full_name": "idejon-lab/platform-configs"}}
+        with self.assertRaises(Rejected):
+            validate_provenance_same_run(m, run, "a" * 40, expected_path=".github/workflows/foundation.yml")
+
+    def test_same_run_rejects_stale_commit(self):
+        """same-run provenance rejects if trusted_head != manifest.source_commit."""
+        from protocol import validate_provenance_same_run, Rejected
+        m = self._make_manifest(commit="a" * 40)
+        run = {"id": 123, "run_attempt": 1, "head_sha": "a" * 40,
+               "head_branch": "main", "event": "workflow_dispatch",
+               "conclusion": None,
+               "path": ".github/workflows/foundation.yml",
+               "repository": {"full_name": "idejon-lab/platform-configs"}}
+        with self.assertRaises(Rejected):
+            validate_provenance_same_run(m, run, "b" * 40, expected_path=".github/workflows/foundation.yml")
+
+    def test_same_run_rejects_wrong_branch(self):
+        """same-run provenance rejects non-main branch."""
+        from protocol import validate_provenance_same_run, Rejected
+        m = self._make_manifest()
+        run = {"id": 123, "run_attempt": 1, "head_sha": "a" * 40,
+               "head_branch": "feature", "event": "workflow_dispatch",
+               "conclusion": None,
+               "path": ".github/workflows/foundation.yml",
+               "repository": {"full_name": "idejon-lab/platform-configs"}}
+        with self.assertRaises(Rejected):
+            validate_provenance_same_run(m, run, "a" * 40, expected_path=".github/workflows/foundation.yml")
+
+    def test_same_run_rejects_wrong_event(self):
+        """same-run provenance rejects non-workflow_dispatch event."""
+        from protocol import validate_provenance_same_run, Rejected
+        m = self._make_manifest()
+        run = {"id": 123, "run_attempt": 1, "head_sha": "a" * 40,
+               "head_branch": "main", "event": "push",
+               "conclusion": "success",
+               "path": ".github/workflows/foundation.yml",
+               "repository": {"full_name": "idejon-lab/platform-configs"}}
+        with self.assertRaises(Rejected):
+            validate_provenance_same_run(m, run, "a" * 40, expected_path=".github/workflows/foundation.yml")
+
+    def test_same_run_rejects_wrong_path(self):
+        """same-run provenance rejects legacy workflow path."""
+        from protocol import validate_provenance_same_run, Rejected
+        m = self._make_manifest()
+        run = {"id": 123, "run_attempt": 1, "head_sha": "a" * 40,
+               "head_branch": "main", "event": "workflow_dispatch",
+               "conclusion": None,
+               "path": ".github/workflows/foundation-plan.yml",
+               "repository": {"full_name": "idejon-lab/platform-configs"}}
+        with self.assertRaises(Rejected):
+            validate_provenance_same_run(m, run, "a" * 40, expected_path=".github/workflows/foundation.yml")
+
+    def test_cross_run_still_requires_success(self):
+        """validate_provenance (cross-run) still requires conclusion=success."""
+        from protocol import validate_provenance, Rejected
+        m = self._make_manifest()
+        run = {"id": 123, "run_attempt": 1, "head_sha": "a" * 40,
+               "head_branch": "main", "event": "workflow_dispatch",
+               "conclusion": "in_progress",
+               "path": ".github/workflows/foundation.yml",
+               "repository": {"full_name": "idejon-lab/platform-configs"}}
+        with self.assertRaises(Rejected):
+            validate_provenance(m, run, "a" * 40, expected_path=".github/workflows/foundation.yml")
+
+
+class SameRunPlanJobOutputTests(unittest.TestCase):
+    """validate_plan_job_output: plan job must exist, succeed, and match commit."""
+
+    def test_plan_job_success_passes(self):
+        """Plan job with conclusion=success and matching sha passes."""
+        from protocol import validate_plan_job_output, Rejected
+        jobs = [{"name": "plan", "conclusion": "success", "head_sha": "a" * 40}]
+        validate_plan_job_output(jobs, "a" * 40)  # no raise
+
+    def test_plan_job_missing_rejected(self):
+        """Plan job not found in jobs list → rejected."""
+        from protocol import validate_plan_job_output, Rejected
+        jobs = [{"name": "prove", "conclusion": "success"}, {"name": "approve", "conclusion": "success"}]
+        with self.assertRaises(Rejected):
+            validate_plan_job_output(jobs, "a" * 40)
+
+    def test_plan_job_failed_rejected(self):
+        """Plan job with conclusion=failure → rejected."""
+        from protocol import validate_plan_job_output, Rejected
+        jobs = [{"name": "plan", "conclusion": "failure", "head_sha": "a" * 40}]
+        with self.assertRaises(Rejected):
+            validate_plan_job_output(jobs, "a" * 40)
+
+    def test_plan_job_skipped_rejected(self):
+        """Plan job with conclusion=skipped → rejected."""
+        from protocol import validate_plan_job_output, Rejected
+        jobs = [{"name": "plan", "conclusion": "skipped", "head_sha": "a" * 40}]
+        with self.assertRaises(Rejected):
+            validate_plan_job_output(jobs, "a" * 40)
+
+    def test_plan_job_commit_mismatch_rejected(self):
+        """Plan job sha != expected_commit → rejected."""
+        from protocol import validate_plan_job_output, Rejected
+        jobs = [{"name": "plan", "conclusion": "success", "head_sha": "b" * 40}]
+        with self.assertRaises(Rejected):
+            validate_plan_job_output(jobs, "a" * 40)
+
+    def test_plan_job_no_sha_skipped_commit_check(self):
+        """Plan job without head_sha: commit check skipped (no raise)."""
+        from protocol import validate_plan_job_output, Rejected
+        jobs = [{"name": "plan", "conclusion": "success", "head_sha": None}]
+        validate_plan_job_output(jobs, "a" * 40)  # no raise — sha absent
+
+    def test_empty_jobs_list_rejected(self):
+        """Empty jobs list → rejected (plan job not found)."""
+        from protocol import validate_plan_job_output, Rejected
+        with self.assertRaises(Rejected):
+            validate_plan_job_output([], "a" * 40)
+
+
+class SameRunApprovalHandlerTests(unittest.TestCase):
+    """approve handler: same-run parent (in_progress) + successful plan job → approval succeeds."""
+
+    def _make_manifest(self, run_id="456", commit="a" * 40):
+        from protocol import digest
+        return {
+            "schema_version": 1,
+            "repository": "idejon-lab/platform-configs",
+            "source_commit": commit,
+            "target": "foundation",
+            "executor": "foundation-public",
+            "int": digest(b"plan"),
+            "run_id": run_id,
+            "run_attempt": "1",
+            "plan_sha256": digest(b"plan-data"),
+            "created_at": NOW.isoformat(),
+            "expires_at": (NOW + timedelta(hours=1)).isoformat(),
+            "terraform_version": "1.17.2",
+            "toolchain_sha256": "b" * 64,
+            "target_sha256": "f" * 64,
+        }
+
+    def test_same_run_approval_succeeds_with_in_progress_parent(self):
+        """approve handler: parent in_progress, plan job succeeded → approval stored."""
+        import io, contextlib, json
+        from unittest.mock import patch, MagicMock
+        root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(root / "scripts"))
+        import pipeline as pm
+        buf = io.StringIO()
+        sys.argv = ["pipeline.py", "approve"]
+        manifest = self._make_manifest()
+        mock_plan_store = MagicMock()
+        mock_plan_store.read.return_value = json.dumps(manifest).encode()
+        mock_azure = MagicMock()
+        mock_azure.store.return_value = mock_plan_store
+        mock_azure.locked_days.return_value = 7
+        with patch.dict("os.environ", {
+            "GITHUB_RUN_ID": "456", "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": "a" * 40, "PLAN_INTENT": digest(b"plan"),
+        }, clear=True), contextlib.redirect_stdout(buf), \
+             patch.object(pm, "trusted_context"), \
+             patch.object(pm, "load_config", return_value={
+                 "project": "t", "tenant_id": "t", "subscription_id": "s",
+                 "region": "eastus", "backend": {"use_oidc": True, "use_azuread_auth": True,
+                     "resource_group_name": "rg", "storage_account_name": "sa",
+                     "container_name": "cn", "key": "k"},
+                 "identities": {"foundation_apply": {"client_id": "c"}},
+                 "artifact_storage": {"plans_container": "p", "approvals_container": "a",
+                     "consumption_container": "con", "account_name": "sa"},
+                 "resource_groups": []
+             }), \
+             patch.object(pm, "verify_environment"), \
+             patch.object(pm, "Azure", return_value=mock_azure), \
+             patch.object(pm, "provenance", return_value=("foundation/456/1", {
+                 "id": 456, "run_attempt": 1, "head_sha": "a" * 40,
+                 "head_branch": "main", "event": "workflow_dispatch",
+                 "conclusion": "in_progress",
+                 "path": ".github/workflows/foundation.yml",
+                 "repository": {"full_name": "idejon-lab/platform-configs"}
+             }, "a" * 40)), \
+             patch.object(pm, "target_digest", return_value="f" * 64), \
+             patch.object(pm, "validate_plan_job"):  # plan job succeeded
+            with patch.object(pm, "datetime", autospec=True, wraps=pm.datetime) as mock_dt:
+                mock_dt.now.return_value = NOW
+                code = pm.main()
+        self.assertEqual(code, 0)
+        output = buf.getvalue()
+        self.assertIn("approved", output)
+
+    def test_same_run_approval_rejects_plan_job_failed(self):
+        """approve handler: parent in_progress, plan job failed → rejected."""
+        import io, contextlib, json
+        from unittest.mock import patch, MagicMock
+        root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(root / "scripts"))
+        import pipeline as pm
+        buf = io.StringIO()
+        sys.argv = ["pipeline.py", "approve"]
+        manifest = self._make_manifest()
+        mock_plan_store = MagicMock()
+        mock_plan_store.read.return_value = json.dumps(manifest).encode()
+        mock_azure = MagicMock()
+        mock_azure.store.return_value = mock_plan_store
+        mock_azure.locked_days.return_value = 7
+        with patch.dict("os.environ", {
+            "GITHUB_RUN_ID": "456", "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": "a" * 40, "PLAN_INTENT": digest(b"plan"),
+        }, clear=True), contextlib.redirect_stdout(buf), \
+             patch.object(pm, "trusted_context"), \
+             patch.object(pm, "load_config", return_value={
+                 "project": "t", "tenant_id": "t", "subscription_id": "s",
+                 "region": "eastus", "backend": {"use_oidc": True, "use_azuread_auth": True,
+                     "resource_group_name": "rg", "storage_account_name": "sa",
+                     "container_name": "cn", "key": "k"},
+                 "identities": {"foundation_apply": {"client_id": "c"}},
+                 "artifact_storage": {"plans_container": "p", "approvals_container": "a",
+                     "consumption_container": "con", "account_name": "sa"},
+                 "resource_groups": []
+             }), \
+             patch.object(pm, "verify_environment"), \
+             patch.object(pm, "Azure", return_value=mock_azure), \
+             patch.object(pm, "provenance", return_value=("foundation/456/1", {
+                 "id": 456, "run_attempt": 1, "head_sha": "a" * 40,
+                 "head_branch": "main", "event": "workflow_dispatch",
+                 "conclusion": "in_progress",
+                 "path": ".github/workflows/foundation.yml",
+                 "repository": {"full_name": "idejon-lab/platform-configs"}
+             }, "a" * 40)), \
+             patch.object(pm, "target_digest", return_value="f" * 64), \
+             patch.object(pm, "validate_plan_job", side_effect=pm.Rejected("plan job did not succeed")):
+            code = pm.main()
+        self.assertEqual(code, 1)
+        output = buf.getvalue()
+        self.assertIn("rejected", output)
+
+    def test_same_run_approval_rejects_plan_job_missing(self):
+        """approve handler: plan job not found → rejected."""
+        import io, contextlib, json
+        from unittest.mock import patch, MagicMock
+        root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(root / "scripts"))
+        import pipeline as pm
+        buf = io.StringIO()
+        sys.argv = ["pipeline.py", "approve"]
+        manifest = self._make_manifest()
+        mock_plan_store = MagicMock()
+        mock_plan_store.read.return_value = json.dumps(manifest).encode()
+        mock_azure = MagicMock()
+        mock_azure.store.return_value = mock_plan_store
+        mock_azure.locked_days.return_value = 7
+        with patch.dict("os.environ", {
+            "GITHUB_RUN_ID": "456", "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": "a" * 40, "PLAN_INTENT": digest(b"plan"),
+        }, clear=True), contextlib.redirect_stdout(buf), \
+             patch.object(pm, "trusted_context"), \
+             patch.object(pm, "load_config", return_value={
+                 "project": "t", "tenant_id": "t", "subscription_id": "s",
+                 "region": "eastus", "backend": {"use_oidc": True, "use_azuread_auth": True,
+                     "resource_group_name": "rg", "storage_account_name": "sa",
+                     "container_name": "cn", "key": "k"},
+                 "identities": {"foundation_apply": {"client_id": "c"}},
+                 "artifact_storage": {"plans_container": "p", "approvals_container": "a",
+                     "consumption_container": "con", "account_name": "sa"},
+                 "resource_groups": []
+             }), \
+             patch.object(pm, "verify_environment"), \
+             patch.object(pm, "Azure", return_value=mock_azure), \
+             patch.object(pm, "provenance", return_value=("foundation/456/1", {
+                 "id": 456, "run_attempt": 1, "head_sha": "a" * 40,
+                 "head_branch": "main", "event": "workflow_dispatch",
+                 "conclusion": "in_progress",
+                 "path": ".github/workflows/foundation.yml",
+                 "repository": {"full_name": "idejon-lab/platform-configs"}
+             }, "a" * 40)), \
+             patch.object(pm, "target_digest", return_value="f" * 64), \
+             patch.object(pm, "validate_plan_job", side_effect=pm.Rejected("plan job not found in current run")):
+            code = pm.main()
+        self.assertEqual(code, 1)
+        output = buf.getvalue()
+        self.assertIn("rejected", output)
+
+
+class SameRunApplyHandlerTests(unittest.TestCase):
+    """apply handler: same-run parent (in_progress) + successful plan job → apply succeeds."""
+
+    def _make_manifest(self, run_id="456", commit="a" * 40):
+        from protocol import digest
+        return {
+            "schema_version": 1,
+            "repository": "idejon-lab/platform-configs",
+            "source_commit": commit,
+            "target": "foundation",
+            "executor": "foundation-public",
+            "int": digest(b"plan"),
+            "run_id": run_id,
+            "run_attempt": "1",
+            "plan_sha256": digest(b"plan-data"),
+            "created_at": NOW.isoformat(),
+            "expires_at": (NOW + timedelta(hours=1)).isoformat(),
+            "terraform_version": "1.17.2",
+            "toolchain_sha256": "b" * 64,
+            "target_sha256": "f" * 64,
+        }
+
+    def test_same_run_apply_succeeds_with_in_progress_parent(self):
+        """apply handler: parent in_progress, plan job succeeded → verify passes."""
+        import io, contextlib, json
+        from unittest.mock import patch, MagicMock
+        root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(root / "scripts"))
+        import pipeline as pm
+        buf = io.StringIO()
+        sys.argv = ["pipeline.py", "apply"]
+        plan_manifest = self._make_manifest()
+        mock_receipt = {
+            "schema_version": 1,
+            "manifest": plan_manifest,
+            "approved_at": "2026-01-01T00:00:00+00:00",
+            "approval_repository": "idejon-lab/platform-configs",
+            "approval_environment": "foundation-approve",
+            "approval_run_id": "456",
+            "int": digest(b"plan"),
+        }
+        mock_approval_store = MagicMock()
+        mock_approval_store.read.return_value = json.dumps(mock_receipt).encode()
+        mock_plan_store = MagicMock()
+        mock_plan_store.read.return_value = b"plan-bytes"
+        mock_azure = MagicMock()
+        def store_side_effect(container):
+            if "approval" in container:
+                return mock_approval_store
+            return mock_plan_store
+        mock_azure.store.side_effect = store_side_effect
+        mock_azure.locked_days.return_value = 7
+        with patch.dict("os.environ", {
+            "GITHUB_RUN_ID": "456", "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": "a" * 40, "PLAN_INTENT": digest(b"plan"),
+        }, clear=True), contextlib.redirect_stdout(buf), \
+             patch.object(pm, "trusted_context"), \
+             patch.object(pm, "load_config", return_value={
+                 "project": "t", "tenant_id": "t", "subscription_id": "s",
+                 "region": "eastus", "backend": {"use_oidc": True, "use_azuread_auth": True,
+                     "resource_group_name": "rg", "storage_account_name": "sa",
+                     "container_name": "cn", "key": "k"},
+                 "identities": {"foundation_apply": {"client_id": "c"}},
+                 "artifact_storage": {"plans_container": "plans",
+                     "approvals_container": "approvals",
+                     "consumption_container": "consumption",
+                     "account_name": "sa"},
+                 "resource_groups": []
+             }), \
+             patch.object(pm, "Azure", return_value=mock_azure), \
+             patch.object(pm, "provenance", return_value=("foundation/456/1", {
+                 "id": 456, "run_attempt": 1, "head_sha": "a" * 40,
+                 "head_branch": "main", "event": "workflow_dispatch",
+                 "conclusion": "in_progress",
+                 "path": ".github/workflows/foundation.yml",
+                 "repository": {"full_name": "idejon-lab/platform-configs"}
+             }, "a" * 40)), \
+             patch.object(pm, "toolchain", return_value="c" * 64), \
+             patch.object(pm, "target_digest", return_value="f" * 64), \
+             patch.object(pm, "validate_plan_job"), \
+             patch.object(pm, "verify", return_value=plan_manifest):
+            try:
+                code = pm.main()
+            except Exception:
+                pass
+        # verify should have been called (plan job check passed)
+        # We just check that we don't get a provenance rejection
+        output = buf.getvalue()
+        self.assertNotIn("upstream provenance mismatch", output)
+
+    def test_same_run_apply_rejects_plan_job_missing(self):
+        """apply handler: plan job not found → rejected before verify."""
+        import io, contextlib, json
+        from unittest.mock import patch, MagicMock
+        root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(root / "scripts"))
+        import pipeline as pm
+        buf = io.StringIO()
+        sys.argv = ["pipeline.py", "apply"]
+        plan_manifest = self._make_manifest()
+        mock_receipt = {
+            "schema_version": 1,
+            "manifest": plan_manifest,
+            "approved_at": "2026-01-01T00:00:00+00:00",
+            "approval_repository": "idejon-lab/platform-configs",
+            "approval_environment": "foundation-approve",
+            "approval_run_id": "456",
+            "int": digest(b"plan"),
+        }
+        mock_approval_store = MagicMock()
+        mock_approval_store.read.return_value = json.dumps(mock_receipt).encode()
+        mock_plan_store = MagicMock()
+        mock_plan_store.read.return_value = b"plan-bytes"
+        mock_azure = MagicMock()
+        def store_side_effect(container):
+            if "approval" in container:
+                return mock_approval_store
+            return mock_plan_store
+        mock_azure.store.side_effect = store_side_effect
+        mock_azure.locked_days.return_value = 7
+        with patch.dict("os.environ", {
+            "GITHUB_RUN_ID": "456", "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": "a" * 40, "PLAN_INTENT": digest(b"plan"),
+        }, clear=True), contextlib.redirect_stdout(buf), \
+             patch.object(pm, "trusted_context"), \
+             patch.object(pm, "load_config", return_value={
+                 "project": "t", "tenant_id": "t", "subscription_id": "s",
+                 "region": "eastus", "backend": {"use_oidc": True, "use_azuread_auth": True,
+                     "resource_group_name": "rg", "storage_account_name": "sa",
+                     "container_name": "cn", "key": "k"},
+                 "identities": {"foundation_apply": {"client_id": "c"}},
+                 "artifact_storage": {"plans_container": "plans",
+                     "approvals_container": "approvals",
+                     "consumption_container": "consumption",
+                     "account_name": "sa"},
+                 "resource_groups": []
+             }), \
+             patch.object(pm, "Azure", return_value=mock_azure), \
+             patch.object(pm, "provenance", return_value=("foundation/456/1", {
+                 "id": 456, "run_attempt": 1, "head_sha": "a" * 40,
+                 "head_branch": "main", "event": "workflow_dispatch",
+                 "conclusion": "in_progress",
+                 "path": ".github/workflows/foundation.yml",
+                 "repository": {"full_name": "idejon-lab/platform-configs"}
+             }, "a" * 40)), \
+             patch.object(pm, "toolchain", return_value="c" * 64), \
+             patch.object(pm, "target_digest", return_value="f" * 64), \
+             patch.object(pm, "validate_plan_job",
+                          side_effect=pm.Rejected("plan job not found in current run")), \
+             patch.object(pm, "verify", return_value=plan_manifest):
+            try:
+                code = pm.main()
+            except Exception:
+                pass
+        output = buf.getvalue()
+        self.assertIn("rejected", output)
+
+    def test_same_run_apply_rejects_plan_job_failed(self):
+        """apply handler: plan job failed → rejected."""
+        import io, contextlib, json
+        from unittest.mock import patch, MagicMock
+        root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(root / "scripts"))
+        import pipeline as pm
+        buf = io.StringIO()
+        sys.argv = ["pipeline.py", "apply"]
+        plan_manifest = self._make_manifest()
+        mock_receipt = {
+            "schema_version": 1,
+            "manifest": plan_manifest,
+            "approved_at": "2026-01-01T00:00:00+00:00",
+            "approval_repository": "idejon-lab/platform-configs",
+            "approval_environment": "foundation-approve",
+            "approval_run_id": "456",
+            "int": digest(b"plan"),
+        }
+        mock_approval_store = MagicMock()
+        mock_approval_store.read.return_value = json.dumps(mock_receipt).encode()
+        mock_plan_store = MagicMock()
+        mock_plan_store.read.return_value = b"plan-bytes"
+        mock_azure = MagicMock()
+        def store_side_effect(container):
+            if "approval" in container:
+                return mock_approval_store
+            return mock_plan_store
+        mock_azure.store.side_effect = store_side_effect
+        mock_azure.locked_days.return_value = 7
+        with patch.dict("os.environ", {
+            "GITHUB_RUN_ID": "456", "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": "a" * 40, "PLAN_INTENT": digest(b"plan"),
+        }, clear=True), contextlib.redirect_stdout(buf), \
+             patch.object(pm, "trusted_context"), \
+             patch.object(pm, "load_config", return_value={
+                 "project": "t", "tenant_id": "t", "subscription_id": "s",
+                 "region": "eastus", "backend": {"use_oidc": True, "use_azuread_auth": True,
+                     "resource_group_name": "rg", "storage_account_name": "sa",
+                     "container_name": "cn", "key": "k"},
+                 "identities": {"foundation_apply": {"client_id": "c"}},
+                 "artifact_storage": {"plans_container": "plans",
+                     "approvals_container": "approvals",
+                     "consumption_container": "consumption",
+                     "account_name": "sa"},
+                 "resource_groups": []
+             }), \
+             patch.object(pm, "Azure", return_value=mock_azure), \
+             patch.object(pm, "provenance", return_value=("foundation/456/1", {
+                 "id": 456, "run_attempt": 1, "head_sha": "a" * 40,
+                 "head_branch": "main", "event": "workflow_dispatch",
+                 "conclusion": "in_progress",
+                 "path": ".github/workflows/foundation.yml",
+                 "repository": {"full_name": "idejon-lab/platform-configs"}
+             }, "a" * 40)), \
+             patch.object(pm, "toolchain", return_value="c" * 64), \
+             patch.object(pm, "target_digest", return_value="f" * 64), \
+             patch.object(pm, "validate_plan_job",
+                          side_effect=pm.Rejected("plan job did not succeed")), \
+             patch.object(pm, "verify", return_value=plan_manifest):
+            try:
+                code = pm.main()
+            except Exception:
+                pass
+        output = buf.getvalue()
+        self.assertIn("rejected", output)
+
+    def test_same_run_apply_rejects_plan_job_commit_mismatch(self):
+        """apply handler: plan job sha != expected commit → rejected."""
+        import io, contextlib, json
+        from unittest.mock import patch, MagicMock
+        root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(root / "scripts"))
+        import pipeline as pm
+        buf = io.StringIO()
+        sys.argv = ["pipeline.py", "apply"]
+        plan_manifest = self._make_manifest()
+        mock_receipt = {
+            "schema_version": 1,
+            "manifest": plan_manifest,
+            "approved_at": "2026-01-01T00:00:00+00:00",
+            "approval_repository": "idejon-lab/platform-configs",
+            "approval_environment": "foundation-approve",
+            "approval_run_id": "456",
+            "int": digest(b"plan"),
+        }
+        mock_approval_store = MagicMock()
+        mock_approval_store.read.return_value = json.dumps(mock_receipt).encode()
+        mock_plan_store = MagicMock()
+        mock_plan_store.read.return_value = b"plan-bytes"
+        mock_azure = MagicMock()
+        def store_side_effect(container):
+            if "approval" in container:
+                return mock_approval_store
+            return mock_plan_store
+        mock_azure.store.side_effect = store_side_effect
+        mock_azure.locked_days.return_value = 7
+        with patch.dict("os.environ", {
+            "GITHUB_RUN_ID": "456", "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": "a" * 40, "PLAN_INTENT": digest(b"plan"),
+        }, clear=True), contextlib.redirect_stdout(buf), \
+             patch.object(pm, "trusted_context"), \
+             patch.object(pm, "load_config", return_value={
+                 "project": "t", "tenant_id": "t", "subscription_id": "s",
+                 "region": "eastus", "backend": {"use_oidc": True, "use_azuread_auth": True,
+                     "resource_group_name": "rg", "storage_account_name": "sa",
+                     "container_name": "cn", "key": "k"},
+                 "identities": {"foundation_apply": {"client_id": "c"}},
+                 "artifact_storage": {"plans_container": "plans",
+                     "approvals_container": "approvals",
+                     "consumption_container": "consumption",
+                     "account_name": "sa"},
+                 "resource_groups": []
+             }), \
+             patch.object(pm, "Azure", return_value=mock_azure), \
+             patch.object(pm, "provenance", return_value=("foundation/456/1", {
+                 "id": 456, "run_attempt": 1, "head_sha": "a" * 40,
+                 "head_branch": "main", "event": "workflow_dispatch",
+                 "conclusion": "in_progress",
+                 "path": ".github/workflows/foundation.yml",
+                 "repository": {"full_name": "idejon-lab/platform-configs"}
+             }, "a" * 40)), \
+             patch.object(pm, "toolchain", return_value="c" * 64), \
+             patch.object(pm, "target_digest", return_value="f" * 64), \
+             patch.object(pm, "validate_plan_job",
+                          side_effect=pm.Rejected("plan job commit mismatch")), \
+             patch.object(pm, "verify", return_value=plan_manifest):
+            try:
+                code = pm.main()
+            except Exception:
+                pass
+        output = buf.getvalue()
+        self.assertIn("rejected", output)

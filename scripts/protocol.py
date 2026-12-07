@@ -192,6 +192,7 @@ def run_key(run_id, attempt):
         raise Rejected("invalid upstream run")
     return f"foundation/{run_id}/{attempt}"
 
+
 def validate_manifest(value):
     fields = {"schema_version", "repository", "source_commit", "target", "executor", "int", "run_id", "run_attempt", "plan_sha256", "created_at", "expires_at", "terraform_version", "toolchain_sha256", "target_sha256"}
     if set(value) != fields or value["schema_version"] != 1:
@@ -217,8 +218,12 @@ def validate_manifest(value):
 INVALID_WORKFLOW = ".github/workflows/foundation-plan.yml"
 
 def validate_provenance(manifest, run, trusted_head, *, expected_path):
+    """Cross-run provenance: strict. Parent must have concluded success.
+
+    This is the legacy/strict path used when the manifest's run_id does not
+    match the current run (parent already completed).
+    """
     validate_manifest(manifest)
-    # Reject legacy workflow paths to force migration to unified workflow
     if run.get("path", "") == INVALID_WORKFLOW:
         raise Rejected("wrong source repository")
     expected = {"id": int(manifest["run_id"]), "run_attempt": int(manifest["run_attempt"]), "head_sha": manifest["source_commit"], "head_branch": "main", "event": "workflow_dispatch", "conclusion": "success", "path": expected_path}
@@ -226,6 +231,65 @@ def validate_provenance(manifest, run, trusted_head, *, expected_path):
         raise Rejected("upstream provenance mismatch")
     if run.get("repository", {}).get("full_name") != manifest["repository"] or trusted_head != manifest["source_commit"]:
         raise Rejected("source is no longer the trusted main commit")
+
+
+def validate_provenance_same_run(manifest, run, trusted_head, *, expected_path):
+    """Same-run provenance: parent may be null/in_progress.
+
+    Validates all metadata fields EXCEPT the parent conclusion. The sibling
+    *plan* job's own status must be verified separately (via the pipeline
+    adapter) before approval is allowed.
+
+    Args:
+        manifest: The plan manifest dictionary.
+        run: Parent run dict from GitHub API (may have conclusion=null).
+        trusted_head: Current HEAD commit SHA (must match manifest).
+        expected_path: Expected workflow path.
+
+    Raises:
+        Rejected: On any metadata mismatch or stale commit.
+    """
+    validate_manifest(manifest)
+    if run.get("path", "") == INVALID_WORKFLOW:
+        raise Rejected("wrong source repository")
+    expected = {"id": int(manifest["run_id"]), "run_attempt": int(manifest["run_attempt"]), "head_sha": manifest["source_commit"], "head_branch": "main", "event": "workflow_dispatch", "path": expected_path}
+    if any(run.get(k) != v for k, v in expected.items()):
+        raise Rejected("upstream provenance mismatch")
+    run_conclusion = run.get("conclusion")
+    if run_conclusion not in (None, "null", "in_progress", "success"):
+        raise Rejected("unparent run conclusion")
+    if run.get("repository", {}).get("full_name") != manifest["repository"] or trusted_head != manifest["source_commit"]:
+        raise Rejected("source is no longer the trusted main commit")
+
+
+def validate_plan_job_output(jobs_list, expected_commit):
+    """Validate the sibling *plan* job succeeded in the current run.
+
+    This is called ONLY from the pipeline adapter after the same-run
+    provenance check. It verifies the plan job's own status (not the
+    parent run's conclusion) to prevent a same-run approval from proceeding
+    before the plan has actually completed.
+
+    Args:
+        jobs_list: The ``jobs`` array from the runs/jobs API response.
+        expected_commit: ``GITHUB_SHA`` – must match the plan job's sha.
+
+    Raises:
+        Rejected: If plan job missing, not successful, or commit mismatches.
+    """
+    plan_job = None
+    for job in jobs_list:
+        if job.get("name") == "plan":
+            plan_job = job
+            break
+    if plan_job is None:
+        raise Rejected("plan job not found in current run")
+    if plan_job.get("conclusion") != "success":
+        raise Rejected("plan job did not succeed")
+    job_sha = plan_job.get("head_sha")
+    if job_sha is not None and job_sha != expected_commit:
+        raise Rejected("plan job commit mismatch")
+
 
 def approve(manifest, expected_digest, run, trusted_head, now, approval_run_id, *, expected_path, intent=None):
     """Approve a manifest and bind the operator's intent into the receipt.
@@ -235,7 +299,11 @@ def approve(manifest, expected_digest, run, trusted_head, now, approval_run_id, 
     manifest – the manifest may be rotated while the receipt intent stays
     fixed to the approved intent hash.
     """
-    validate_provenance(manifest, run, trusted_head, expected_path=expected_path)
+    run_conclusion = run.get("conclusion")
+    if run_conclusion in (None, "null", "in_progress"):
+        validate_provenance_same_run(manifest, run, trusted_head, expected_path=expected_path)
+    else:
+        validate_provenance(manifest, run, trusted_head, expected_path=expected_path)
     if not HEX.fullmatch(expected_digest) or expected_digest != manifest["plan_sha256"]:
         raise Rejected("reviewed plan digest mismatch")
     if not NUMBER.fullmatch(str(approval_run_id)):
@@ -261,7 +329,11 @@ def verify(receipt, plan_bytes, executor, run, trusted_head, now, expected_run_i
     if receipt["approval_repository"] != "idejon-lab/platform-configs" or receipt["approval_environment"] != "foundation-approve":
         raise Rejected("wrong approval authority")
     m = validate_manifest(receipt["manifest"])
-    validate_provenance(m, run, trusted_head, expected_path=expected_path)
+    run_conclusion = run.get("conclusion")
+    if run_conclusion in (None, "null", "in_progress"):
+        validate_provenance_same_run(m, run, trusted_head, expected_path=expected_path)
+    else:
+        validate_provenance(m, run, trusted_head, expected_path=expected_path)
     if (str(m["run_id"]), str(m["run_attempt"])) != (str(expected_run_id), str(expected_attempt)):
         raise Rejected("receipt belongs to a different run")
     if m["executor"] != executor or digest(plan_bytes) != m["plan_sha256"] or m["toolchain_sha256"] != toolchain_sha256 or m["target_sha256"] != target_sha256 or m["int"] != expected_intent or m["int"] != receipt_int:
