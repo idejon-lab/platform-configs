@@ -1,5 +1,4 @@
-name: Trusted foundation saved plan and apply
-on:
+name: Terraform
   workflow_dispatch:
     inputs:
       operation:
