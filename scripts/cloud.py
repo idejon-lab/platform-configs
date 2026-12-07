@@ -31,13 +31,19 @@ class RemoteHTTPFailure(Rejected):
         self.safe_code = safe_code
         super().__init__("remote HTTP request rejected")
 
+_STAGE_MESSAGES = {
+    "github-oidc-token":    "github-oidc-token",
+    "oidc-claims":          "oidc-claims",
+    "entra-token-exchange": "entra-token-exchange",
+}
+
 class AzureTokenFailure(Rejected):
     def __init__(self, stage, status=None, safe_code=None, claims=None):
         self.stage = stage
         self.status = status
         self.safe_code = safe_code
         self.claims = claims
-        super().__init__("Azure OIDC token request rejected")
+        super().__init__(_STAGE_MESSAGES.get(stage, "azure-token-failure"))
 
 def request(url, *, headers=None, data=None, method=None):
     try:

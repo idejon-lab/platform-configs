@@ -13,12 +13,25 @@ import sys
 import tarfile
 import uuid
 from enrollment_contract import validate_enrollment
-from protocol import Rejected, approve, canonical, consume, digest, plan_counts, run_key, validate_manifest, verify, rejection_code, FOUNDATION_TTL
+from protocol import Rejected, approve, canonical, consume, digest, plan_counts, run_key, validate_manifest, verify, rejection_code, FOUNDATION_TTL, CODE_REMOTE_FAILURE
 from cloud import Azure, AzureTokenFailure, RemoteHTTPFailure, github, load_config, request, trusted_context, verify_environment
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / ".runtime"
 TF = "1.17.2"
+NUMBER = re.compile(r"[1-9][0-9]{0,19}\Z")
+HEX64 = re.compile(r"[0-9a-f]{64}\Z")
+
+# Strict fixed allowlist: maps CLI operation names to intent values used in
+# plan manifests and receipt intent binding.  Never accept both modes; hash
+# exactly once as required by protocol.
+DESTROY_PLAN_MAPPING = {
+    "destroy-plan":  "destroy-plan",
+    "destroy-apply": "destroy-plan",
+    "plan":          "plan",
+    "apply":         "plan",
+}
+
 
 def output(status, summary=None):
     # Public output is a fixed allowlist; never interpolate an exception or child output.
@@ -38,6 +51,23 @@ def setup():
     RUNTIME.mkdir(mode=0o700, exist_ok=True)
     os.chmod(RUNTIME, 0o700)
     os.umask(0o077)
+
+def validate_plan_inputs(plan_run_id, plan_run_attempt, plan_sha256):
+    """Validate plan provenance inputs before approved operations.
+
+    Must reject: invalid numeric IDs, self-references, non-hex digests.
+    Raises Rejected with a fixed code — never interpolates untrusted input.
+    """
+    if not NUMBER.fullmatch(str(plan_run_id)):
+        raise Rejected("invalid plan run id")
+    if not NUMBER.fullmatch(str(plan_run_attempt)):
+        raise Rejected("invalid plan run attempt")
+    if not HEX64.fullmatch(plan_sha256):
+        raise Rejected("invalid plan sha256 digest")
+    # Self-reference check: the plan must come from a different workflow run
+    current_run_id = os.environ.get("GITHUB_RUN_ID", "")
+    if NUMBER.fullmatch(current_run_id) and str(plan_run_id) == str(current_run_id):
+        raise Rejected("plan run must differ from apply run")
 
 def provenance(run_id, attempt):
     key = run_key(run_id, attempt)
@@ -175,7 +205,7 @@ def smoke(config):
 def _age_encrypt(archive_path, recipient, *, cipher_path=None):
     """Age-encrypt an archive.  Returns True on success.
 
-    Encryption failure is silent \u2013 it never masks the caller's
+    Encryption failure is silent – it never masks the caller's
     original success/failure.  The encrypted file is only uploaded
     when encryption succeeds.
     """
@@ -212,7 +242,7 @@ def _upload_operation_transcript(archive, cipher, manifest, plan_bytes, phase, i
 
     Transcript contains: fixed diagnostic header + log content.
     Manifest fields (source_commit, plan_sha256) are omitted when
-    manifest is None \u2013 the transcript is created regardless of
+    manifest is None – the transcript is created regardless of
     whether the operation succeeded, but metadata is best-effort.
 
     Encryption failure is silently ignored; the raw log was already
@@ -247,7 +277,7 @@ def _upload_apply_transcript(manifest, plan_bytes, intent, log):
 
     Transcript contains: fixed diagnostic header + apply.log content.
     Uploaded only when encryption succeeds.  Encryption failure is
-    silently ignored \u2013 original success is already confirmed by
+    silently ignored – original success is already confirmed by
     ``output("applied")`` before this runs; Azure archival already
     persisted the raw log in the ``finally`` block above.
     """
@@ -286,7 +316,7 @@ def _finalizer(store, key, log, manifest, operation="apply"):
         key: Blob key prefix (e.g. "foundation/123/1").
         log: Path to the operation log file.
         manifest: Verified manifest dict, or None on early failure.
-        operation: "plan" or "apply" \u2013 selects cipher/key naming.
+        operation: "plan" or "apply" – selects cipher/key naming.
     """
     if log and log.exists():
         try:
@@ -342,7 +372,7 @@ def plan(config, intent):
             raise
         output("planned", counts)
     finally:
-        # Best-effort plan diagnostic \u2013 never masks primary output.
+        # Best-effort plan diagnostic – never masks primary output.
         try:
             if manifest is not None and parsed is not None:
                 for item in parsed.get("resource_changes", []):
@@ -361,12 +391,15 @@ def approval(config, run_id, attempt, expected_digest, expected_path, intent):
         raise Rejected("invalid receipt schema") from exc
     if manifest["target_sha256"] != target_digest(config):
         raise Rejected("bootstrap destination changed since planning")
-    receipt = approve(manifest, expected_digest, run, head, datetime.now(timezone.utc), os.environ["GITHUB_RUN_ID"], expected_path=expected_path)
+    # Verify the intent hash matches the manifest before binding to receipt.
+    if manifest["int"] != intent:
+        raise Rejected("intended operation does not match manifest intent")
+    receipt = approve(manifest, expected_digest, run, head, datetime.now(timezone.utc), os.environ["GITHUB_RUN_ID"], expected_path=expected_path, intent=intent)
     azure.locked_days(config["artifact_storage"]["consumption_container"])
     azure.store(config["artifact_storage"]["approvals_container"]).create(key + "/approval.json", canonical(receipt))
     output("approved")
 
-def apply(config, run_id, attempt, expected_path, intent):
+def apply(config, run_id, attempt, expected_sha256, intent):
     key, run, head = provenance(run_id, attempt)
     azure = Azure(config, "foundation_apply")
     a = config["artifact_storage"]
@@ -381,7 +414,14 @@ def apply(config, run_id, attempt, expected_path, intent):
         data = plans_store.read(key + "/plan.tfplan")
     except Exception:
         raise Rejected("backend readback mismatch") from None
-    manifest = verify(receipt, data, "foundation-public", run, head, datetime.now(timezone.utc), run_id, attempt, toolchain(), target_digest(config), expected_path=expected_path, expected_intent=intent)
+    # Independently derive expected intent from the strict mapping and verify
+    # that BOTH receipt and manifest share that same intent — cross-mode reuse
+    # is rejected. The intent is already derived from DESTROY_PLAN_MAPPING in
+    # main(); verify it matches the receipt and manifest independently.
+    manifest = verify(receipt, data, "foundation-public", run, head, datetime.now(timezone.utc), run_id, attempt, toolchain(), target_digest(config), expected_path=".github/workflows/foundation.yml", expected_intent=intent, receipt_int=receipt["int"])
+    # Post-verify explicit digest gate: operator-provided SHA256 must equal manifest.
+    if expected_sha256 != manifest["plan_sha256"]:
+        raise Rejected("reviewed plan digest mismatch")
     if receipt["approval_run_id"] != os.environ["GITHUB_RUN_ID"]:
         raise Rejected("approval and apply run mismatch")
     if manifest["source_commit"] != os.environ["GITHUB_SHA"]:
@@ -401,16 +441,28 @@ def apply(config, run_id, attempt, expected_path, intent):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("operation", choices=["verify-plan", "verify-approve", "verify-apply", "smoke", "plan", "approve", "apply"])
-    parser.add_argument("--run-id")
-    parser.add_argument("--attempt")
+    parser.add_argument("operation", choices=["validate-inputs", "verify-plan", "verify-approve", "verify-apply", "smoke", "plan", "approve", "apply", "destroy-plan", "destroy-apply"])
+    parser.add_argument("--plan-run-id")
+    parser.add_argument("--plan-run-attempt")
     parser.add_argument("--plan-sha256")
     args = parser.parse_args()
     stage = "workflow-context"
+    # Fixed allowlist: map CLI operation → intent hash (hashed once in plan).
+    # Never accept both modes; intent flows plan → approve (receipt) → verify.
+    op_intent = DESTROY_PLAN_MAPPING.get(args.operation, "plan")
     try:
+        # validate-inputs runs before OIDC/env checks (ungated).
+        # Rejected exceptions are caught by the except clause below.
+        if args.operation == "validate-inputs":
+            plan_run_id = os.environ.get("PLAN_RUN_ID", args.plan_run_id or "")
+            plan_run_attempt = os.environ.get("PLAN_RUN_ATTEMPT", args.plan_run_attempt or "")
+            plan_sha256 = os.environ.get("PLAN_SHA256", args.plan_sha256 or "")
+            validate_plan_inputs(plan_run_id, plan_run_attempt, plan_sha256)
+            output("input-validation-passed")
+            return 0
         trusted_context("idejon-lab/platform-configs")
         setup()
-        name = "foundation-plan" if args.operation in {"verify-plan", "smoke", "plan"} else "foundation-approve" if args.operation in {"verify-approve", "approve"} else "foundation-apply"
+        name = "foundation-plan" if args.operation in {"verify-plan", "smoke", "plan", "destroy-plan"} else "foundation-approve" if args.operation in {"verify-approve", "approve"} else "foundation-apply"
         stage = "environment-policy"
         verify_environment(name)
         stage = "receipt-validation"
@@ -420,15 +472,23 @@ def main():
         elif args.operation == "smoke":
             smoke(config)
             output("backend-smoke-passed")
-        elif args.operation == "plan":
-            intent = os.environ.get("PLAN_INTENT", "plan")
+        elif args.operation in {"plan", "destroy-plan"}:
+            intent = os.environ.get("PLAN_INTENT", op_intent)
             plan(config, intent)
         elif args.operation == "approve":
-            intent = os.environ.get("PLAN_INTENT", "")
-            approval(config, args.run_id, args.attempt, args.plan_sha256, ".github/workflows/foundation.yml", intent)
+            intent = os.environ.get("PLAN_INTENT", op_intent)
+            plan_run_id = os.environ.get("PLAN_RUN_ID", args.plan_run_id or "")
+            plan_run_attempt = os.environ.get("PLAN_RUN_ATTEMPT", args.plan_run_attempt or "")
+            plan_sha256 = os.environ.get("PLAN_SHA256", args.plan_sha256 or "")
+            validate_plan_inputs(plan_run_id, plan_run_attempt, plan_sha256)
+            approval(config, plan_run_id, plan_run_attempt, plan_sha256, ".github/workflows/foundation.yml", intent)
         else:
-            intent = os.environ.get("PLAN_INTENT", "apply")
-            apply(config, args.run_id, args.attempt, ".github/workflows/foundation.yml", intent)
+            intent = os.environ.get("PLAN_INTENT", op_intent)
+            plan_run_id = os.environ.get("PLAN_RUN_ID", args.plan_run_id or "")
+            plan_run_attempt = os.environ.get("PLAN_RUN_ATTEMPT", args.plan_run_attempt or "")
+            plan_sha256 = os.environ.get("PLAN_SHA256", args.plan_sha256 or "")
+            validate_plan_inputs(plan_run_id, plan_run_attempt, plan_sha256)
+            apply(config, plan_run_id, plan_run_attempt, plan_sha256, intent)
     except SmokeFailure as error:
         summary = {"stage": error.stage, "cleanup": "failed" if error.cleanup_failed else "ok"}
         if error.http_status is not None:

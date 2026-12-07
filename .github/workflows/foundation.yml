@@ -11,6 +11,18 @@ on:
           - apply
           - destroy-plan
           - destroy-apply
+      plan_run_id:
+        description: "Plan run ID from the approved manifest"
+        required: false
+        type: number
+      plan_run_attempt:
+        description: "Plan run attempt from the approved manifest"
+        required: false
+        type: number
+      plan_sha256:
+        description: "Plan file SHA256 digest from the approved manifest"
+        required: false
+        type: string
 permissions:
   contents: read
   actions: read
@@ -54,7 +66,7 @@ jobs:
       BOOTSTRAP_RECEIPT_JSON: ${{ secrets.BOOTSTRAP_RECEIPT_JSON }}
       FOUNDATION_TFVARS_JSON: ${{ secrets.FOUNDATION_TFVARS_JSON }}
       PLAN_AGE_RECIPIENT: ${{ vars.PLAN_AGE_RECIPIENT }}
-      PLAN_INTENT: ${{ github.event.inputs.operation }}
+      PLAN_INTENT: ${{ github.event.inputs.operation == 'destroy-plan' && 'destroy-plan' || 'plan' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -82,9 +94,22 @@ jobs:
           path: platform-configs/plan-transcript.tar.age
           retention-days: 1
           if-no-files-found: warn
+  validate-inputs:
+    if: github.repository == 'idejon-lab/platform-configs' && github.ref == 'refs/heads/main' && vars.PLATFORM_DEPLOYMENT_ENABLED == 'true' && (github.event.inputs.operation == 'apply' || github.event.inputs.operation == 'destroy-apply')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    env:
+      PLAN_RUN_ID: ${{ inputs.plan_run_id }}
+      PLAN_RUN_ATTEMPT: ${{ inputs.plan_run_attempt }}
+      PLAN_SHA256: ${{ inputs.plan_sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: python3 scripts/pipeline.py validate-inputs
   approve:
     if: github.repository == 'idejon-lab/platform-configs' && github.ref == 'refs/heads/main' && vars.PLATFORM_DEPLOYMENT_ENABLED == 'true' && (github.event.inputs.operation == 'apply' || github.event.inputs.operation == 'destroy-apply')
-    needs: prove
+    needs: [prove, validate-inputs]
     runs-on: ubuntu-24.04
     environment: foundation-approve
     timeout-minutes: 10
@@ -96,15 +121,15 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       PLATFORM_DEPLOYMENT_ENABLED: ${{ vars.PLATFORM_DEPLOYMENT_ENABLED }}
       BOOTSTRAP_RECEIPT_JSON: ${{ secrets.BOOTSTRAP_RECEIPT_JSON }}
-      PLAN_INTENT: ${{ github.event.inputs.operation == 'destroy-apply' && 'destroy-apply' || 'apply' }}
-      PLAN_RUN_ID: ${{ github.run_id }}
-      PLAN_RUN_ATTEMPT: ${{ github.run_attempt }}
-      PLAN_SHA256: ${{ github.sha }}
+      PLAN_INTENT: ${{ github.event.inputs.operation == 'destroy-apply' && 'destroy-plan' || 'plan' }}
+      PLAN_RUN_ID: ${{ inputs.plan_run_id }}
+      PLAN_RUN_ATTEMPT: ${{ inputs.plan_run_attempt }}
+      PLAN_SHA256: ${{ inputs.plan_sha256 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - run: python3 scripts/pipeline.py approve --run-id "$PLAN_RUN_ID" --attempt "$PLAN_RUN_ATTEMPT" --plan-sha256 "$PLAN_SHA256"
+      - run: python3 scripts/pipeline.py approve
   apply:
     if: github.repository == 'idejon-lab/platform-configs' && github.ref == 'refs/heads/main' && vars.PLATFORM_DEPLOYMENT_ENABLED == 'true' && (github.event.inputs.operation == 'apply' || github.event.inputs.operation == 'destroy-apply') && needs.approve.result == 'success'
     needs: [approve]
@@ -120,9 +145,10 @@ jobs:
       PLATFORM_DEPLOYMENT_ENABLED: ${{ vars.PLATFORM_DEPLOYMENT_ENABLED }}
       BOOTSTRAP_RECEIPT_JSON: ${{ secrets.BOOTSTRAP_RECEIPT_JSON }}
       PLAN_AGE_RECIPIENT: ${{ vars.PLAN_AGE_RECIPIENT }}
-      PLAN_INTENT: ${{ github.event.inputs.operation == 'destroy-apply' && 'destroy-apply' || 'apply' }}
-      PLAN_RUN_ID: ${{ github.run_id }}
-      PLAN_RUN_ATTEMPT: ${{ github.run_attempt }}
+      PLAN_INTENT: ${{ github.event.inputs.operation == 'destroy-apply' && 'destroy-plan' || 'plan' }}
+      PLAN_RUN_ID: ${{ inputs.plan_run_id }}
+      PLAN_RUN_ATTEMPT: ${{ inputs.plan_run_attempt }}
+      PLAN_SHA256: ${{ inputs.plan_sha256 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -135,7 +161,7 @@ jobs:
       - name: Install age from Ubuntu
         run: sudo apt-get update -qq && sudo apt-get install -y age
       - working-directory: platform-configs
-        run: python3 scripts/pipeline.py ${{ github.event.inputs.operation == 'destroy-apply' && 'destroy-apply' || 'apply' }} --run-id "$PLAN_RUN_ID" --attempt "$PLAN_RUN_ATTEMPT"
+        run: python3 scripts/pipeline.py ${{ github.event.inputs.operation == 'destroy-apply' && 'destroy-apply' || 'apply' }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
