@@ -126,10 +126,12 @@ class WorkflowTests(unittest.TestCase):
         for path in (root / ".github/workflows").glob("*.yml"):
             content = path.read_text()
             if path.name == "foundation.yml":
-                # Plan review + plan diagnostic + apply transcript
-                self.assertEqual(content.count("upload-artifact@"), 3)
+                # Plan review + plan diagnostic + prove diagnostic + approve diagnostic + apply transcript
+                self.assertEqual(content.count("upload-artifact@"), 5)
                 self.assertRegex(content, r"(?m)^          path: platform-configs/plan-review\.tar\.gz\.age$")
                 self.assertRegex(content, r"(?m)^          path: platform-configs/plan-transcript\.tar\.age$")
+                self.assertRegex(content, r"(?m)^          path: platform-configs/prove-transcript\.tar\.age$")
+                self.assertRegex(content, r"(?m)^          path: platform-configs/approve-transcript\.tar\.age$")
                 self.assertRegex(content, r"(?m)^          path: platform-configs/apply-transcript\.tar\.age$")
             else:
                 self.assertNotIn("upload-artifact@", content)
@@ -665,11 +667,12 @@ class ApplyTranscriptTests(unittest.TestCase):
         try:
             # Mock _age_encrypt to track the call without running age
             mock_encrypt = MagicMock(return_value=True)
-            with patch.object(pm, "_age_encrypt", mock_encrypt):
-                _upload_apply_transcript(manifest, plan_bytes, "test-intent", log_path)
-                self.assertTrue(mock_encrypt.called, "_age_encrypt should be called")
-                cp = mock_encrypt.call_args.kwargs.get("cipher_path", "")
-                self.assertTrue(str(cp).endswith("apply-transcript.tar.age"))
+            with patch.dict("os.environ", {"PLAN_AGE_RECIPIENT": "age1" + "q" * 58}):
+                with patch.object(pm, "_age_encrypt", mock_encrypt):
+                    _upload_apply_transcript(manifest, plan_bytes, "test-intent", log_path)
+                    self.assertTrue(mock_encrypt.called, "_age_encrypt should be called")
+                    cp = mock_encrypt.call_args.kwargs.get("cipher_path", "")
+                    self.assertTrue(str(cp).endswith("apply-transcript.tar.age"))
 
             # Verify the tar archive was created with correct headers
             self.assertTrue(archive_file.exists(), "archive should exist after transcript generation")
@@ -729,12 +732,12 @@ class GatingTopologyTests(unittest.TestCase):
         # Plan job runs regardless of operation — intent is derived in PLAN_INTENT env var
         # The job's `if:` condition no longer gates on plan/destroy-plan operation.
         plan_section = wf[wf.index("plan:"):wf.index("approve:")]
-        # Plan job should NOT gate on operation type in its if condition
+        # Plan job should NOT gate on operation type in its if condition (only checks enabled flag)
         self.assertNotIn("github.event.inputs.operation == 'plan'", plan_section)
-        self.assertNotIn("github.event.inputs.operation == 'destroy-plan')", plan_section)
-        # But PLAN_INTENT env var should derive destroy-plan intent for destroy-apply
+        # PLAN_INTENT env var should use parenthesized expressions for correct precedence
         self.assertIn("PLAN_INTENT:", plan_section)
         self.assertIn("destroy-apply", plan_section)
+        self.assertIn("destroy-plan", plan_section)
 
     def test_apply_no_matrix_bypass(self):
         """Apply job does not use matrix to bypass approval."""
@@ -1089,11 +1092,12 @@ class PlanTranscriptTests(unittest.TestCase):
         archive_file = RUNTIME / "plan-diag.tar"
         try:
             mock_encrypt = MagicMock(return_value=True)
-            with patch.object(pm, "_age_encrypt", mock_encrypt):
-                _upload_plan_diagnostic(manifest, plan_bytes, "plan", log_path)
-                self.assertTrue(mock_encrypt.called)
-                cp = mock_encrypt.call_args.kwargs.get("cipher_path", "")
-                self.assertTrue(str(cp).endswith("plan-transcript.tar.age"))
+            with patch.dict("os.environ", {"PLAN_AGE_RECIPIENT": "age1" + "q" * 58}):
+                with patch.object(pm, "_age_encrypt", mock_encrypt):
+                    _upload_plan_diagnostic(manifest, plan_bytes, "plan", log_path)
+                    self.assertTrue(mock_encrypt.called)
+                    cp = mock_encrypt.call_args.kwargs.get("cipher_path", "")
+                    self.assertTrue(str(cp).endswith("plan-transcript.tar.age"))
 
             # Verify tar archive was created
             self.assertTrue(archive_file.exists())
@@ -1205,8 +1209,9 @@ class FinalizerTests(unittest.TestCase):
         cipher.unlink(missing_ok=True)
         try:
             mock_encrypt = MagicMock(return_value=True)
-            with patch.object(pm, "_age_encrypt", mock_encrypt):
-                _finalizer(fake_store, "foundation/123/1", log_path, manifest=manifest, operation="plan")
+            with patch.dict("os.environ", {"PLAN_AGE_RECIPIENT": "age1" + "q" * 58}):
+                with patch.object(pm, "_age_encrypt", mock_encrypt):
+                    _finalizer(fake_store, "foundation/123/1", log_path, manifest=manifest, operation="plan")
 
             # Both archive and diagnostic should have been created
             self.assertEqual(fake_store.create.call_count, 1)
@@ -1403,7 +1408,7 @@ class FinalizerTests(unittest.TestCase):
             fake_store = MagicMock()
             fake_store.create = MagicMock()
             # Explicitly control env – no PLAN_AGE_RECIPIENT
-            with patch.dict("os.environ", {"PLAN_AGE_RECIPIENT": "age1mockkey000000000000000000000000000000000000000000000"}, clear=True):
+            with patch.dict("os.environ", {"PLAN_AGE_RECIPIENT": "age1" + "q" * 58}, clear=True):
                 with patch("pipeline._age_encrypt", mock_encrypt):
                     _finalizer(fake_store, "foundation/123/1", log_path, manifest=None, operation="plan")
 
@@ -2209,7 +2214,7 @@ class ApplyWithoutApprovalTests(unittest.TestCase):
         mock_azure.locked_days.return_value = 7
         with patch.dict("os.environ", {
             "GITHUB_RUN_ID": "456", "GITHUB_RUN_ATTEMPT": "1",
-            "GITHUB_SHA": "a" * 40, "PLAN_INTENT": digest(b"plan"),
+            "GITHUB_SHA": "a" * 40, "PLAN_INTENT": "plan",
         }, clear=True), contextlib.redirect_stdout(buf), \
              patch.object(pm, "trusted_context"), \
              patch.object(pm, "load_config", return_value={
@@ -2458,7 +2463,7 @@ class SameRunApprovalHandlerTests(unittest.TestCase):
         mock_azure.locked_days.return_value = 7
         with patch.dict("os.environ", {
             "GITHUB_RUN_ID": "456", "GITHUB_RUN_ATTEMPT": "1",
-            "GITHUB_SHA": "a" * 40, "PLAN_INTENT": digest(b"plan"),
+            "GITHUB_SHA": "a" * 40, "PLAN_INTENT": "plan",
         }, clear=True), contextlib.redirect_stdout(buf), \
              patch.object(pm, "trusted_context"), \
              patch.object(pm, "load_config", return_value={
@@ -2506,7 +2511,7 @@ class SameRunApprovalHandlerTests(unittest.TestCase):
         mock_azure.locked_days.return_value = 7
         with patch.dict("os.environ", {
             "GITHUB_RUN_ID": "456", "GITHUB_RUN_ATTEMPT": "1",
-            "GITHUB_SHA": "a" * 40, "PLAN_INTENT": digest(b"plan"),
+            "GITHUB_SHA": "a" * 40, "PLAN_INTENT": "plan",
         }, clear=True), contextlib.redirect_stdout(buf), \
              patch.object(pm, "trusted_context"), \
              patch.object(pm, "load_config", return_value={
@@ -2552,7 +2557,7 @@ class SameRunApprovalHandlerTests(unittest.TestCase):
         mock_azure.locked_days.return_value = 7
         with patch.dict("os.environ", {
             "GITHUB_RUN_ID": "456", "GITHUB_RUN_ATTEMPT": "1",
-            "GITHUB_SHA": "a" * 40, "PLAN_INTENT": digest(b"plan"),
+            "GITHUB_SHA": "a" * 40, "PLAN_INTENT": "plan",
         }, clear=True), contextlib.redirect_stdout(buf), \
              patch.object(pm, "trusted_context"), \
              patch.object(pm, "load_config", return_value={
@@ -2636,7 +2641,7 @@ class SameRunApplyHandlerTests(unittest.TestCase):
         mock_azure.locked_days.return_value = 7
         with patch.dict("os.environ", {
             "GITHUB_RUN_ID": "456", "GITHUB_RUN_ATTEMPT": "1",
-            "GITHUB_SHA": "a" * 40, "PLAN_INTENT": digest(b"plan"),
+            "GITHUB_SHA": "a" * 40, "PLAN_INTENT": "plan",
         }, clear=True), contextlib.redirect_stdout(buf), \
              patch.object(pm, "trusted_context"), \
              patch.object(pm, "load_config", return_value={
@@ -2704,7 +2709,7 @@ class SameRunApplyHandlerTests(unittest.TestCase):
         mock_azure.locked_days.return_value = 7
         with patch.dict("os.environ", {
             "GITHUB_RUN_ID": "456", "GITHUB_RUN_ATTEMPT": "1",
-            "GITHUB_SHA": "a" * 40, "PLAN_INTENT": digest(b"plan"),
+            "GITHUB_SHA": "a" * 40, "PLAN_INTENT": "plan",
         }, clear=True), contextlib.redirect_stdout(buf), \
              patch.object(pm, "trusted_context"), \
              patch.object(pm, "load_config", return_value={
@@ -2771,7 +2776,7 @@ class SameRunApplyHandlerTests(unittest.TestCase):
         mock_azure.locked_days.return_value = 7
         with patch.dict("os.environ", {
             "GITHUB_RUN_ID": "456", "GITHUB_RUN_ATTEMPT": "1",
-            "GITHUB_SHA": "a" * 40, "PLAN_INTENT": digest(b"plan"),
+            "GITHUB_SHA": "a" * 40, "PLAN_INTENT": "plan",
         }, clear=True), contextlib.redirect_stdout(buf), \
              patch.object(pm, "trusted_context"), \
              patch.object(pm, "load_config", return_value={
@@ -2838,7 +2843,7 @@ class SameRunApplyHandlerTests(unittest.TestCase):
         mock_azure.locked_days.return_value = 7
         with patch.dict("os.environ", {
             "GITHUB_RUN_ID": "456", "GITHUB_RUN_ATTEMPT": "1",
-            "GITHUB_SHA": "a" * 40, "PLAN_INTENT": digest(b"plan"),
+            "GITHUB_SHA": "a" * 40, "PLAN_INTENT": "plan",
         }, clear=True), contextlib.redirect_stdout(buf), \
              patch.object(pm, "trusted_context"), \
              patch.object(pm, "load_config", return_value={

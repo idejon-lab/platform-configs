@@ -38,6 +38,13 @@ jobs:
       - run: python3 scripts/pipeline.py verify-plan
       - name: Verify environment policy
         run: python3 scripts/pipeline.py verify-plan
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: encrypted-prove-diagnostic
+          path: platform-configs/prove-transcript.tar.age
+          retention-days: 1
+          if-no-files-found: warn
   plan:
     if: github.repository == 'idejon-lab/platform-configs' && github.ref == 'refs/heads/main' && vars.PLATFORM_DEPLOYMENT_ENABLED == 'true'
     needs: prove
@@ -54,7 +61,7 @@ jobs:
       BOOTSTRAP_RECEIPT_JSON: ${{ secrets.BOOTSTRAP_RECEIPT_JSON }}
       FOUNDATION_TFVARS_JSON: ${{ secrets.FOUNDATION_TFVARS_JSON }}
       PLAN_AGE_RECIPIENT: ${{ vars.PLAN_AGE_RECIPIENT }}
-      PLAN_INTENT: ${{ github.event.inputs.operation == 'destroy-plan' || github.event.inputs.operation == 'destroy-apply' && 'destroy-plan' || 'plan' }}
+      PLAN_INTENT: ${{ ((github.event.inputs.operation == 'destroy-plan') || (github.event.inputs.operation == 'destroy-apply')) && 'destroy-plan' || 'plan' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -67,7 +74,7 @@ jobs:
       - name: Install age from Ubuntu
         run: sudo apt-get update -qq && sudo apt-get install -y age
       - working-directory: platform-configs
-        run: python3 scripts/pipeline.py ${{ github.event.inputs.operation == 'destroy-plan' || github.event.inputs.operation == 'destroy-apply' && 'destroy-plan' || 'plan' }}
+        run: python3 scripts/pipeline.py ${{ ((github.event.inputs.operation == 'destroy-plan') || (github.event.inputs.operation == 'destroy-apply')) && 'destroy-plan' || 'plan' }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -83,7 +90,7 @@ jobs:
           retention-days: 1
           if-no-files-found: warn
   approve:
-    if: github.repository == 'idejon-lab/platform-configs' && github.ref == 'refs/heads/main' && vars.PLATFORM_DEPLOYMENT_ENABLED == 'true' && (github.event.inputs.operation == 'apply' || github.event.inputs.operation == 'destroy-apply')
+    if: github.repository == 'idejon-lab/platform-configs' && github.ref == 'refs/heads/main' && vars.PLATFORM_DEPLOYMENT_ENABLED == 'true' && ((github.event.inputs.operation == 'apply') || (github.event.inputs.operation == 'destroy-apply'))
     needs: [prove, plan]
     runs-on: ubuntu-24.04
     environment: foundation-approve
@@ -96,14 +103,21 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       PLATFORM_DEPLOYMENT_ENABLED: ${{ vars.PLATFORM_DEPLOYMENT_ENABLED }}
       BOOTSTRAP_RECEIPT_JSON: ${{ secrets.BOOTSTRAP_RECEIPT_JSON }}
-      PLAN_INTENT: ${{ github.event.inputs.operation == 'destroy-apply' && 'destroy-plan' || 'plan' }}
+      PLAN_INTENT: ${{ ((github.event.inputs.operation == 'apply')) && 'plan' || ((github.event.inputs.operation == 'destroy-apply')) && 'destroy-plan' || 'plan' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - run: python3 scripts/pipeline.py approve
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: encrypted-approve-diagnostic
+          path: platform-configs/approve-transcript.tar.age
+          retention-days: 1
+          if-no-files-found: warn
   apply:
-    if: github.repository == 'idejon-lab/platform-configs' && github.ref == 'refs/heads/main' && vars.PLATFORM_DEPLOYMENT_ENABLED == 'true' && (github.event.inputs.operation == 'apply' || github.event.inputs.operation == 'destroy-apply') && needs.approve.result == 'success'
+    if: github.repository == 'idejon-lab/platform-configs' && github.ref == 'refs/heads/main' && vars.PLATFORM_DEPLOYMENT_ENABLED == 'true' && ((github.event.inputs.operation == 'apply') || (github.event.inputs.operation == 'destroy-apply')) && needs.approve.result == 'success'
     needs: [approve]
     runs-on: ubuntu-24.04
     environment: foundation-apply
@@ -117,7 +131,7 @@ jobs:
       PLATFORM_DEPLOYMENT_ENABLED: ${{ vars.PLATFORM_DEPLOYMENT_ENABLED }}
       BOOTSTRAP_RECEIPT_JSON: ${{ secrets.BOOTSTRAP_RECEIPT_JSON }}
       PLAN_AGE_RECIPIENT: ${{ vars.PLAN_AGE_RECIPIENT }}
-      PLAN_INTENT: ${{ github.event.inputs.operation == 'destroy-apply' && 'destroy-plan' || 'plan' }}
+      PLAN_INTENT: ${{ ((github.event.inputs.operation == 'destroy-apply')) && 'destroy-plan' || 'plan' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -130,7 +144,7 @@ jobs:
       - name: Install age from Ubuntu
         run: sudo apt-get update -qq && sudo apt-get install -y age
       - working-directory: platform-configs
-        run: python3 scripts/pipeline.py ${{ github.event.inputs.operation == 'destroy-apply' && 'destroy-apply' || 'apply' }}
+        run: python3 scripts/pipeline.py ${{ (github.event.inputs.operation == 'destroy-apply') && 'destroy-apply' || 'apply' }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

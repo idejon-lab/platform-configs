@@ -53,6 +53,9 @@ CODE_GITHUB_OIDC_TOKEN     = "github-oidc-token"
 CODE_OIDC_CLAIMS           = "oidc-claims"
 CODE_ENTRA_TOKEN_EXCHANGE  = "entra-token-exchange"
 
+# Intent mismatch (dedicated – not generic digest-mismatch)
+CODE_INTENT_MISMATCH       = "intent-mismatch"
+
 # Resource / storage failures
 CODE_TARGET_MISMATCH       = "target-mismatch"
 CODE_RETENTION_WRITE       = "retention-write"
@@ -163,6 +166,9 @@ def rejection_code(rejected: Rejected) -> str:
         "approval and apply run mismatch": CODE_INVALID_RECEIPT_RUN,
         "checkout differs from approved source": CODE_STALE_COMMIT,
         "bootstrap destination changed since planning": CODE_TARGET_MISMATCH,
+        "intended operation does not match manifest intent": CODE_INTENT_MISMATCH,
+        "cross-mode plan intent mismatch": CODE_INTENT_MISMATCH,
+        "approval intent does not match manifest intent": CODE_INTENT_MISMATCH,
     }
     msg = str(rejected)
     return _MAP.get(msg, CODE_UNKNOWN_ERROR)
@@ -336,7 +342,9 @@ def verify(receipt, plan_bytes, executor, run, trusted_head, now, expected_run_i
         validate_provenance(m, run, trusted_head, expected_path=expected_path)
     if (str(m["run_id"]), str(m["run_attempt"])) != (str(expected_run_id), str(expected_attempt)):
         raise Rejected("receipt belongs to a different run")
-    if m["executor"] != executor or digest(plan_bytes) != m["plan_sha256"] or m["toolchain_sha256"] != toolchain_sha256 or m["target_sha256"] != target_sha256 or m["int"] != expected_intent or m["int"] != receipt_int:
+    if m["int"] != expected_intent or m["int"] != receipt_int:
+        raise Rejected("cross-mode plan intent mismatch")
+    if m["executor"] != executor or digest(plan_bytes) != m["plan_sha256"] or m["toolchain_sha256"] != toolchain_sha256 or m["target_sha256"] != target_sha256:
         raise Rejected("plan, executor or toolchain mismatch")
     if not timestamp(m["created_at"]) <= timestamp(receipt["approved_at"]) <= now < timestamp(m["expires_at"]):
         raise Rejected("approval expired or clock invalid")
