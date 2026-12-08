@@ -3,14 +3,23 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: "Operation: plan, apply, destroy-plan, or destroy-apply"
+        description: "Operation: plan, apply, import, destroy-plan, or destroy-apply"
         required: true
         type: choice
         options:
           - plan
           - apply
+          - import
           - destroy-plan
           - destroy-apply
+      import_address:
+        description: "Terraform resource address (e.g. azurerm_virtual_machine_extension.k3s_ready)"
+        required: false
+        type: string
+      import_resource_id:
+        description: "Azure resource ID shape"
+        required: false
+        type: string
 permissions:
   contents: read
   actions: read
@@ -61,7 +70,7 @@ jobs:
       BOOTSTRAP_RECEIPT_JSON: ${{ secrets.BOOTSTRAP_RECEIPT_JSON }}
       FOUNDATION_TFVARS_JSON: ${{ secrets.FOUNDATION_TFVARS_JSON }}
       PLAN_AGE_RECIPIENT: ${{ vars.PLAN_AGE_RECIPIENT }}
-      PLAN_INTENT: ${{ ((github.event.inputs.operation == 'destroy-plan') || (github.event.inputs.operation == 'destroy-apply')) && 'destroy-plan' || 'plan' }}
+      PLAN_INTENT: ${{ ((github.event.inputs.operation == 'destroy-plan') || (github.event.inputs.operation == 'destroy-apply')) && 'destroy-plan' || ((github.event.inputs.operation == 'import') && 'import' || 'plan') }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -74,7 +83,7 @@ jobs:
       - name: Install age from Ubuntu
         run: sudo apt-get update -qq && sudo apt-get install -y age
       - working-directory: platform-configs
-        run: python3 scripts/pipeline.py ${{ ((github.event.inputs.operation == 'destroy-plan') || (github.event.inputs.operation == 'destroy-apply')) && 'destroy-plan' || 'plan' }}
+        run: python3 scripts/pipeline.py ${{ (github.event.inputs.operation == 'destroy-plan') && 'destroy-plan' || (github.event.inputs.operation == 'import') && 'import' || 'plan' }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -90,7 +99,7 @@ jobs:
           retention-days: 1
           if-no-files-found: warn
   apply:
-    if: github.repository == 'idejon-lab/platform-configs' && github.ref == 'refs/heads/main' && vars.PLATFORM_DEPLOYMENT_ENABLED == 'true' && ((github.event.inputs.operation == 'apply') || (github.event.inputs.operation == 'destroy-apply')) && needs.prove.result == 'success' && needs.plan.result == 'success'
+    if: github.repository == 'idejon-lab/platform-configs' && github.ref == 'refs/heads/main' && vars.PLATFORM_DEPLOYMENT_ENABLED == 'true' && ((github.event.inputs.operation == 'apply') || (github.event.inputs.operation == 'destroy-apply') || (github.event.inputs.operation == 'import')) && needs.prove.result == 'success' && needs.plan.result == 'success'
     needs: [prove, plan]
     runs-on: ubuntu-24.04
     environment: foundation-apply
@@ -104,7 +113,9 @@ jobs:
       PLATFORM_DEPLOYMENT_ENABLED: ${{ vars.PLATFORM_DEPLOYMENT_ENABLED }}
       BOOTSTRAP_RECEIPT_JSON: ${{ secrets.BOOTSTRAP_RECEIPT_JSON }}
       PLAN_AGE_RECIPIENT: ${{ vars.PLAN_AGE_RECIPIENT }}
-      PLAN_INTENT: ${{ ((github.event.inputs.operation == 'destroy-apply')) && 'destroy-plan' || 'plan' }}
+      PLAN_INTENT: ${{ (github.event.inputs.operation == 'destroy-apply') && 'destroy-plan' || (github.event.inputs.operation == 'import') && 'import' || 'plan' }}
+      IMPORT_ADDRESS: ${{ github.event.inputs.import_address }}
+      IMPORT_RESOURCE_ID: ${{ github.event.inputs.import_resource_id }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -123,7 +134,7 @@ jobs:
       - name: Install age from Ubuntu
         run: sudo apt-get update -qq && sudo apt-get install -y age
       - working-directory: platform-configs
-        run: python3 scripts/pipeline.py ${{ (github.event.inputs.operation == 'destroy-apply') && 'destroy-apply' || 'apply' }}
+        run: python3 scripts/pipeline.py ${{ (github.event.inputs.operation == 'destroy-apply') && 'destroy-apply' || (github.event.inputs.operation == 'import') && 'import' || 'apply' }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

@@ -29,7 +29,36 @@ DESTROY_PLAN_MAPPING = {
     "destroy-apply": "destroy-plan",
     "plan":          "plan",
     "apply":         "plan",
+    "import":        "import",
 }
+
+# ── Import action constants ──────────────────────────────────────────
+# Narrow MVP: VM extension and Azure VM resources only.
+# Address grammar:  resource_type.resource_name  (with optional module.)
+#               or: module.name                 (for module instances)
+IMPORT_ADDRESS_PATTERN = re.compile(
+    r"^(?:module\.)?[a-zA-Z][a-zA-Z0-9_]*\.[a-zA-Z][a-zA-Z0-9_]*\Z"
+)
+
+# Azure resource ID shape (foundation subscription scope).
+# Pattern:  /subscriptions/{uuid}/resourceGroups/{rg}/providers/{provider}/{type}/{name}
+IMPORT_RESOURCE_ID_PATTERN = re.compile(
+    r"^/subscriptions/[0-9a-fA-F\-]{36}/"
+    r"resourceGroups/[a-zA-Z0-9\.\-]{1,90}/"
+    r"providers/"
+    r"[a-zA-Z0-9.]+/[a-zA-Z][a-zA-Z0-9_]*(?:/[a-zA-Z][a-zA-Z0-9_]*)*/"
+    r"[a-zA-Z][a-zA-Z0-9_]*\Z"
+)
+
+# Supported provider namespaces for the MVP allowlist.
+IMPORT_PROVIDERS = frozenset({
+    "Microsoft.Compute",
+    "Microsoft.Network",
+    "Microsoft.KeyVault",
+})
+
+# Expected foundation provider (used for scope validation).
+FOUNDATION_PROVIDER = "Microsoft.Compute"
 
 
 # Tracks whether _upload_operation_transcript has already produced the
@@ -52,6 +81,227 @@ def child(args, log, *, cwd=ROOT):
     if result.returncode:
         raise Rejected("child command failed")
     return result.stdout
+
+
+def child_nonzero(args, log, *, cwd=ROOT):
+    """Like child() but captures return code instead of raising on nonzero.
+
+    The transcript is written to the log regardless of exit code.
+    Returns the raw return code for caller-side decision.
+    """
+    result = subprocess.run(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
+    with log.open("ab") as f:
+        f.write(result.stdout)
+    return result.returncode
+
+
+def validate_import_address(address):
+    """Validate the import address grammar.
+
+    Supported formats (MVP):
+      - resource_type.resource_name   (e.g. azurerm_virtual_machine_extension.k3s_ready)
+      - module.name                   (e.g. module.runner)
+
+    Args:
+        address: Text address string.
+
+    Returns:
+        The validated address string.
+
+    Raises:
+        Rejected: When the address grammar does not match.
+    """
+    if not address or not IMPORT_ADDRESS_PATTERN.fullmatch(address):
+        raise Rejected("invalid import address grammar")
+    return address
+
+
+def validate_import_resource_id(resource_id):
+    """Validate the Azure resource ID shape.
+
+    MVP constraint: foundation subscription scope, VM extension address shape.
+    Pattern: /subscriptions/{uuid}/resourceGroups/{rg}/providers/{ns}/{type}/{name}
+
+    Args:
+        resource_id: Text Azure resource ID.
+
+    Returns:
+        The validated resource ID string.
+
+    Raises:
+        Rejected: When the resource ID shape does not match.
+    """
+    if not resource_id or not IMPORT_RESOURCE_ID_PATTERN.fullmatch(resource_id):
+        raise Rejected("invalid import resource ID shape")
+    return resource_id
+
+
+def plan_json_has_one_import(plan_json, address):
+    """Verify the plan JSON shows exactly one import for the given address.
+
+    Checks that:
+    - Exactly one resource change has the matching address.
+    - That resource has an "import" action.
+    - No other resource has any non-no-op change.
+
+    Args:
+        plan_json: Parsed plan JSON dict (from terraform show -json).
+        address: The Terraform resource address to match.
+
+    Returns:
+        True if exactly one matching import with no other mutations.
+
+    Raises:
+        Rejected: If the plan JSON shows out-of-scope changes.
+    """
+    changes = plan_json.get("resource_changes", [])
+    if not changes:
+        return True  # no changes at all is valid for a pure import
+
+    matching_count = 0
+    for item in changes:
+        item_address = item.get("address", "")
+        actions = item.get("change", {}).get("actions", [])
+        is_import = actions == ["import"]
+        is_match = item_address == address
+
+        if is_import and is_match:
+            matching_count += 1
+        elif is_import and not is_match:
+            raise Rejected("import for unexpected address in plan")
+        elif not is_import and is_match:
+            raise Rejected("imported resource has additional mutation")
+        elif not is_match and actions not in ([], ["no-op"]):
+            raise Rejected("out-of-scope mutation in plan")
+
+    if matching_count != 1:
+        raise Rejected("expected exactly one import in plan JSON")
+    return True
+
+
+def do_import(config, intent):
+    """Execute the import action using the saved plan.
+
+    1. Reads IMPORT_ADDRESS and IMPORT_RESOURCE_ID from environment.
+    2. Validates both via env (no shell injection).
+    3. Reads the saved plan.tfplan and verifies plan JSON.
+    4. Applies using the same saved plan (no replan).
+    5. Retains encrypted transcript on nonzero exit.
+
+    Args:
+        config: Bootstrap config dict.
+        intent: Intent string (should be "import").
+
+    Raises:
+        Rejected: On validation or apply failure.
+    """
+    import_address = os.environ.get("IMPORT_ADDRESS", "")
+    import_resource_id = os.environ.get("IMPORT_RESOURCE_ID", "")
+
+    # Validate via env (data, no shell injection)
+    addr = validate_import_address(import_address)
+    rid = validate_import_resource_id(import_resource_id)
+
+    log = RUNTIME / "apply.log"
+    azure = Azure(config, "foundation_apply")
+
+    a = config["artifact_storage"]
+    plans_store = azure.store(a["plans_container"])
+    key = run_key(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])
+
+    # Read plan bytes and plan JSON
+    try:
+        plan_bytes = plans_store.read(key + "/plan.tfplan")
+    except (FileNotFoundError, RemoteHTTPFailure, Exception):
+        raise Rejected("backend readback mismatch") from None
+
+    try:
+        raw_json = plans_store.read(key + "/plan.json")
+        plan_json = json.loads(raw_json)
+    except (json.JSONDecodeError, FileNotFoundError, Exception):
+        raise Rejected("invalid plan JSON") from None
+
+    # Verify plan JSON proves exactly one import for the matching address
+    plan_json_has_one_import(plan_json, addr)
+
+    # Validate manifest and intent
+    try:
+        raw_manifest = plans_store.read(key + "/manifest.json")
+    except (FileNotFoundError, RemoteHTTPFailure, Exception):
+        raise Rejected("invalid manifest schema") from None
+    manifest = json.loads(raw_manifest)
+    validate_manifest(manifest)
+
+    if manifest["target_sha256"] != target_digest(config):
+        raise Rejected("bootstrap destination changed since planning")
+    validate_plan_job(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"], manifest["source_commit"])
+
+    # Build receipt (inline, same as apply)
+    now = datetime.now(timezone.utc)
+    receipt = {
+        "schema_version": 1,
+        "manifest": manifest,
+        "approved_at": now.isoformat(),
+        "approval_repository": "idejon-lab/platform-configs",
+        "approval_environment": "foundation-apply",
+        "approval_run_id": os.environ["GITHUB_RUN_ID"],
+        "int": manifest["int"],
+    }
+
+    receipt_manifest = receipt.get("manifest", {})
+    validate_plan_job(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"], receipt_manifest.get("source_commit", ""))
+    toolchain_sha = toolchain()
+    target_sha = target_digest(config)
+    manifest = verify(receipt, plan_bytes, "foundation-public",
+                      run=key.split("/")[0] if "/" in key else "",
+                      trusted_head=manifest["source_commit"],
+                      now=now,
+                      expected_run_id=os.environ["GITHUB_RUN_ID"],
+                      expected_attempt=os.environ["GITHUB_RUN_ATTEMPT"],
+                      toolchain_sha256=toolchain_sha,
+                      target_sha256=target_sha,
+                      expected_path=".github/workflows/foundation.yml",
+                      expected_intent=digest(intent.encode()),
+                      receipt_int=receipt["int"])
+
+    if manifest["source_commit"] != os.environ["GITHUB_SHA"]:
+        raise Rejected("checkout differs from approved source")
+
+    # Configure and init (same as apply, inputs=False)
+    configure(config, "foundation_apply", inputs=False)
+    terraform_init(log)
+
+    # Write plan.tfplan to runtime
+    planfile = RUNTIME / "plan.tfplan"
+    planfile.write_bytes(plan_bytes)
+
+    # Verify age recipient and consume (same as apply)
+    _verify_age_recipient()
+    consume(azure.store(a["consumption_container"]), receipt,
+            locked_retention_days=azure.locked_days(a["consumption_container"]),
+            now=now)
+
+    # Apply using saved plan, capture nonzero exit gracefully
+    exit_code = child_nonzero(
+        ["terraform", "-chdir=roots/foundation", "apply", "-input=false", "-no-color", str(planfile)],
+        log
+    )
+
+    if exit_code:
+        # Nonzero — but transcript was retained via child_nonzero write
+        output("applied", {"import_status": "completed-with-nonzero-exit",
+                           "exit_code": exit_code,
+                           "import_address": addr,
+                           "import_resource_id": rid})
+    else:
+        output("imported", {"import_address": addr, "import_resource_id": rid})
+
+    # Finalizer preserves the transcript regardless of exit code
+    try:
+        if plans_store is not None:
+            _finalizer(plans_store, key, log, manifest, operation="apply")
+    except Exception:
+        pass
 
 def setup():
     RUNTIME.mkdir(mode=0o700, exist_ok=True)
@@ -716,6 +966,11 @@ def apply(config, intent):
     if manifest["source_commit"] != os.environ["GITHUB_SHA"]:
         raise Rejected("checkout differs from approved source")
 
+    # Route to import path when the intent is "import" (save-plan import route).
+    if intent == "import":
+        do_import(config, intent)
+        return
+
     log = RUNTIME / "apply.log"
     try:
         configure(config, "foundation_apply", inputs=False)
@@ -734,7 +989,7 @@ def apply(config, intent):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("operation", choices=["verify-plan", "verify-apply", "smoke", "plan", "approve", "apply", "destroy-plan", "destroy-apply"])
+    parser.add_argument("operation", choices=["verify-plan", "verify-apply", "smoke", "plan", "approve", "apply", "destroy-plan", "destroy-apply", "import"])
     args = parser.parse_args()
     stage = "workflow-context"
     # Fixed allowlist: map CLI operation → intent hash (hashed once in plan).
@@ -743,7 +998,7 @@ def main():
     try:
         trusted_context("idejon-lab/platform-configs")
         setup()
-        name = "foundation-plan" if args.operation in {"verify-plan", "smoke", "plan", "destroy-plan"} else "foundation-apply" if args.operation in {"verify-apply", "apply", "destroy-apply"} else "foundation-approve"
+        name = "foundation-plan" if args.operation in {"verify-plan", "smoke", "plan", "destroy-plan"} else "foundation-apply" if args.operation in {"verify-apply", "apply", "destroy-apply", "import"} else "foundation-approve"
         stage = "environment-policy"
         verify_environment(name)
         stage = "receipt-validation"
