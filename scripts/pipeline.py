@@ -263,6 +263,7 @@ def _create_import_config(import_address, import_resource_id, *, config_dir=None
         ],
     }
     target = config_dir if config_dir is not None else RUNTIME
+    target.mkdir(parents=True, exist_ok=True)
     config_file = target / "import_config.tf.json"
     config_file.write_text(json.dumps(config, indent=2))
     # Validate: verify it's parseable JSON with required keys.
@@ -380,6 +381,7 @@ def do_import(config, intent):
     terraform_init(log)
 
     # Write plan.tfplan to runtime
+    RUNTIME.mkdir(parents=True, exist_ok=True)
     planfile = RUNTIME / "plan.tfplan"
     planfile.write_bytes(plan_bytes)
 
