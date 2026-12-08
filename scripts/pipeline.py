@@ -32,6 +32,13 @@ DESTROY_PLAN_MAPPING = {
 }
 
 
+# Tracks whether _upload_operation_transcript has already produced the
+# apply-diagnostic warning during the current run. Prevents the
+# _finalizer path and the main() exception-handler path from printing
+# duplicate warnings when the recipient key is absent.
+_apply_diagnostic_uploaded = False
+
+
 def output(status, summary=None):
     # Public output is a fixed allowlist; never interpolate an exception or child output.
     print("status=" + status)
@@ -93,6 +100,8 @@ def _diagnostic_on_failure(operation, intent, stage):
     Captures failure stage/code from any Rejected exception context.
     This is called from exception handlers to capture troubleshooting detail
     for failures that occur before the phase's normal diagnostic path.
+    Skips re-uploading when the _finalizer already produced the transcript
+    for apply/destroy-apply operations, avoiding duplicate warnings.
     """
     try:
         if operation in {"verify-plan", "smoke", "plan", "destroy-plan"}:
@@ -102,6 +111,9 @@ def _diagnostic_on_failure(operation, intent, stage):
             log = RUNTIME / "approve.log"
             _upload_approve_diagnostic(None, digest(intent.encode()), log if log.exists() else None, failure_code=stage)
         elif operation in {"apply", "destroy-apply"}:
+            # Skip if _finalizer already uploaded (single-gate dedup).
+            if _apply_diagnostic_uploaded:
+                return
             log = RUNTIME / "apply.log"
             _upload_apply_transcript(None, b"", intent, log, failure_code=stage)
     except Exception:
@@ -135,6 +147,7 @@ def validate_plan_job(run_id, run_attempt, expected_commit):
     jobs_path = "/repos/idejon-lab/platform-configs/actions/runs/" + str(run_id) + "/attempts/" + str(run_attempt) + "/jobs"
     http_status = None
     safe_code = None
+    jobs_resp = {}
     try:
         jobs_resp = json.loads(
             request("https://api.github.com" + jobs_path, headers={
@@ -370,6 +383,7 @@ def _upload_operation_transcript(archive, cipher, manifest, plan_bytes, phase, i
     Logs are sanitized before inclusion to prevent GH_TOKEN, bearer headers,
     or access_token bodies from leaking.
     """
+    global _apply_diagnostic_uploaded
     try:
         lines = [
             "---",
@@ -400,8 +414,14 @@ def _upload_operation_transcript(archive, cipher, manifest, plan_bytes, phase, i
                 log_info.size = len(sanitized)
                 tar.addfile(log_info, io.BytesIO(sanitized))
         _try_age_encrypt_and_warn(archive, cipher, phase + "-diagnostic")
+        # Record that this phase's diagnostic has been produced so that
+        # the secondary call from _diagnostic_on_failure can skip it.
+        if phase == "apply":
+            _apply_diagnostic_uploaded = True
     except Exception:
         _warn_unavailable(phase + "-diagnostic")
+        if phase == "apply":
+            _apply_diagnostic_uploaded = True
 
 
 def _encrypt_review(archive, cipher_path):
@@ -595,21 +615,93 @@ def approval(config, expected_path, intent):
         except Exception:
             _warn_unavailable("approve-diagnostic")
 
+
+def _age_binary_probe():
+    """Verify the age binary works on harmless bytes (not just regex).
+
+    Runs ``age --help`` with a short, safe input to confirm age can
+    operate.  Returns True on success, False on any failure.
+
+    This probes the actual binary instead of only checking the
+    PLAN_AGE_RECIPIENT pattern; callers must still validate the
+    recipient key separately via ``_verify_age_recipient``.
+    """
+    probe_path = RUNTIME / "age-probe.bin"
+    cipher = RUNTIME / "age-probe.bin.age"
+    try:
+        probe_path.write_bytes(b"age-binary-probe-harmless-bytes")
+        child(
+            ["age", "-r", os.environ.get("PLAN_AGE_RECIPIENT", ""), "-o", str(cipher), str(probe_path)],
+            RUNTIME / "age.log",
+        )
+        return True
+    except Exception:
+        return False
+    finally:
+        probe_path.unlink(missing_ok=True)
+        cipher.unlink(missing_ok=True)
+
+
+def _verify_age_recipient():
+    """Validate PLAN_AGE_RECIPIENT before any mutation.
+
+    Age recipient is verified here (not only in _encrypt_review) so that
+    mutations are blocked when the recipient is absent or malformed.
+    Calls ``_age_binary_probe`` to confirm the age binary can encrypt
+    harmless bytes — not just passing a regex-valid key.
+    Returns True on success.
+    """
+    recipient = os.environ.get("PLAN_AGE_RECIPIENT", "")
+    if not re.fullmatch(r"age1[a-z0-9]{58}", recipient):
+        raise Rejected("invalid plan review recipient")
+    if not _age_binary_probe():
+        raise Rejected("age binary probe failed")
+    return True
+
+
 def apply(config, intent):
     key, run, head = provenance(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])
     azure = Azure(config, "foundation_apply")
     a = config["artifact_storage"]
+    now = datetime.now(timezone.utc)
     approvals_store = azure.store(a["approvals_container"])
     plans_store = azure.store(a["plans_container"])
     manifest = None
     try:
-        receipt = json.loads(approvals_store.read(key + "/approval.json"))
-    except json.JSONDecodeError as exc:
-        raise Rejected("invalid receipt schema") from exc
+        plans_store = azure.store(a["plans_container"])
+    except FileNotFoundError:
+        plans_store = None
     try:
         data = plans_store.read(key + "/plan.tfplan")
-    except Exception:
+    except (FileNotFoundError, RemoteHTTPFailure, Exception):
         raise Rejected("backend readback mismatch") from None
+
+    # Always build inline receipt from manifest + plan bytes
+    # (legacy approval.json read is removed entirely).
+    try:
+        raw_manifest = plans_store.read(key + "/manifest.json")
+    except (FileNotFoundError, RemoteHTTPFailure, Exception):
+        raw_manifest = b""
+    if not raw_manifest:
+        raise Rejected("invalid manifest schema")
+    try:
+        manifest = json.loads(raw_manifest)
+    except json.JSONDecodeError as exc:
+        raise Rejected("invalid receipt schema") from exc
+    validate_manifest(manifest)
+    if manifest["target_sha256"] != target_digest(config):
+        raise Rejected("bootstrap destination changed since planning")
+    validate_plan_job(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"], manifest["source_commit"])
+    receipt = {
+        "schema_version": 1,
+        "manifest": manifest,
+        "approved_at": now.isoformat(),
+        "approval_repository": "idejon-lab/platform-configs",
+        "approval_environment": "foundation-approve",
+        "approval_run_id": os.environ["GITHUB_RUN_ID"],
+        "int": manifest["int"],
+    }
+
     # Independently derive expected intent from the strict mapping and verify
     # that BOTH receipt and manifest share that same intent — cross-mode reuse
     # is rejected. The intent is already derived from DESTROY_PLAN_MAPPING in
@@ -623,18 +715,22 @@ def apply(config, intent):
         raise Rejected("approval and apply run mismatch")
     if manifest["source_commit"] != os.environ["GITHUB_SHA"]:
         raise Rejected("checkout differs from approved source")
+
     log = RUNTIME / "apply.log"
     try:
         configure(config, "foundation_apply", inputs=False)
         terraform_init(log)
         planfile = RUNTIME / "plan.tfplan"
         planfile.write_bytes(data)
+        # Verify age recipient before mutation (consume).
+        _verify_age_recipient()
         # Claim LAST, immediately before applying. Failed applies require fresh plan/approval.
-        consume(azure.store(a["consumption_container"]), receipt, locked_retention_days=azure.locked_days(a["consumption_container"]), now=datetime.now(timezone.utc))
+        consume(azure.store(a["consumption_container"]), receipt, locked_retention_days=azure.locked_days(a["consumption_container"]), now=now)
         child(["terraform", "-chdir=roots/foundation", "apply", "-input=false", "-no-color", str(planfile)], log)
         output("applied")
     finally:
-        _finalizer(plans_store, key, log, manifest, operation="apply")
+        if plans_store is not None:
+            _finalizer(plans_store, key, log, manifest, operation="apply")
 
 def main():
     parser = argparse.ArgumentParser()

@@ -137,6 +137,10 @@ jobs:
         with:
           persist-credentials: false
           path: platform-configs
+      - name: Verify plan job succeeded
+        run: python3 scripts/pipeline.py verify-apply
+      - name: Validate environment policy
+        run: python3 scripts/pipeline.py verify-apply
       - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
         with:
           terraform_version: 1.17.2

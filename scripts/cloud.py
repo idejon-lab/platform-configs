@@ -38,12 +38,17 @@ _STAGE_MESSAGES = {
 }
 
 class AzureTokenFailure(Rejected):
+    KNOWN_CODES = {"github-oidc-token", "oidc-claims", "entra-token-exchange"}
     def __init__(self, stage, status=None, safe_code=None, claims=None):
         self.stage = stage
         self.status = status
         self.safe_code = safe_code
         self.claims = claims
-        super().__init__(_STAGE_MESSAGES.get(stage, "azure-token-failure"))
+        super().__init__("Azure OIDC token request rejected")
+    def __str__(self):
+        if self.stage in self.KNOWN_CODES:
+            return self.stage
+        return "azure-token-failure"
 
 def request(url, *, headers=None, data=None, method=None):
     try:
