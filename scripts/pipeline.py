@@ -697,7 +697,7 @@ def apply(config, intent):
         "manifest": manifest,
         "approved_at": now.isoformat(),
         "approval_repository": "idejon-lab/platform-configs",
-        "approval_environment": "foundation-approve",
+        "approval_environment": "foundation-apply",
         "approval_run_id": os.environ["GITHUB_RUN_ID"],
         "int": manifest["int"],
     }
@@ -743,7 +743,7 @@ def main():
     try:
         trusted_context("idejon-lab/platform-configs")
         setup()
-        name = "foundation-plan" if args.operation in {"verify-plan", "smoke", "plan", "destroy-plan"} else "foundation-approve" if args.operation in {"verify-apply", "approve"} else "foundation-apply"
+        name = "foundation-plan" if args.operation in {"verify-plan", "smoke", "plan", "destroy-plan"} else "foundation-apply" if args.operation in {"verify-apply", "apply", "destroy-apply"} else "foundation-approve"
         stage = "environment-policy"
         verify_environment(name)
         stage = "receipt-validation"

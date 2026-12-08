@@ -89,36 +89,9 @@ jobs:
           path: platform-configs/plan-transcript.tar.age
           retention-days: 1
           if-no-files-found: warn
-  approve:
-    if: github.repository == 'idejon-lab/platform-configs' && github.ref == 'refs/heads/main' && vars.PLATFORM_DEPLOYMENT_ENABLED == 'true' && ((github.event.inputs.operation == 'apply') || (github.event.inputs.operation == 'destroy-apply'))
-    needs: [prove, plan]
-    runs-on: ubuntu-24.04
-    environment: foundation-approve
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      actions: read
-      id-token: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      PLATFORM_DEPLOYMENT_ENABLED: ${{ vars.PLATFORM_DEPLOYMENT_ENABLED }}
-      BOOTSTRAP_RECEIPT_JSON: ${{ secrets.BOOTSTRAP_RECEIPT_JSON }}
-      PLAN_INTENT: ${{ ((github.event.inputs.operation == 'apply')) && 'plan' || ((github.event.inputs.operation == 'destroy-apply')) && 'destroy-plan' || 'plan' }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - run: python3 scripts/pipeline.py approve
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: encrypted-approve-diagnostic
-          path: platform-configs/approve-transcript.tar.age
-          retention-days: 1
-          if-no-files-found: warn
   apply:
-    if: github.repository == 'idejon-lab/platform-configs' && github.ref == 'refs/heads/main' && vars.PLATFORM_DEPLOYMENT_ENABLED == 'true' && ((github.event.inputs.operation == 'apply') || (github.event.inputs.operation == 'destroy-apply')) && needs.approve.result == 'success'
-    needs: [approve]
+    if: github.repository == 'idejon-lab/platform-configs' && github.ref == 'refs/heads/main' && vars.PLATFORM_DEPLOYMENT_ENABLED == 'true' && ((github.event.inputs.operation == 'apply') || (github.event.inputs.operation == 'destroy-apply')) && needs.prove.result == 'success' && needs.plan.result == 'success'
+    needs: [prove, plan]
     runs-on: ubuntu-24.04
     environment: foundation-apply
     timeout-minutes: 45
@@ -138,8 +111,10 @@ jobs:
           persist-credentials: false
           path: platform-configs
       - name: Verify plan job succeeded
+        working-directory: platform-configs
         run: python3 scripts/pipeline.py verify-apply
       - name: Validate environment policy
+        working-directory: platform-configs
         run: python3 scripts/pipeline.py verify-apply
       - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
         with:

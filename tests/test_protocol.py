@@ -126,12 +126,11 @@ class WorkflowTests(unittest.TestCase):
         for path in (root / ".github/workflows").glob("*.yml"):
             content = path.read_text()
             if path.name == "foundation.yml":
-                # Plan review + plan diagnostic + prove diagnostic + approve diagnostic + apply transcript
-                self.assertEqual(content.count("upload-artifact@"), 5)
+                # Plan review + plan diagnostic + prove diagnostic + apply transcript
+                self.assertEqual(content.count("upload-artifact@"), 4)
                 self.assertRegex(content, r"(?m)^          path: platform-configs/plan-review\.tar\.gz\.age$")
                 self.assertRegex(content, r"(?m)^          path: platform-configs/plan-transcript\.tar\.age$")
                 self.assertRegex(content, r"(?m)^          path: platform-configs/prove-transcript\.tar\.age$")
-                self.assertRegex(content, r"(?m)^          path: platform-configs/approve-transcript\.tar\.age$")
                 self.assertRegex(content, r"(?m)^          path: platform-configs/apply-transcript\.tar\.age$")
             else:
                 self.assertNotIn("upload-artifact@", content)
@@ -148,7 +147,6 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("vars.PLATFORM_BACKEND_SMOKE_ENABLED == 'true'", smoke)
         self.assertIn("PLATFORM_DEPLOYMENT_ENABLED: ${{ vars.PLATFORM_BACKEND_SMOKE_ENABLED }}", smoke)
         self.assertIn("vars.PLATFORM_DEPLOYMENT_ENABLED == 'true'", unified)
-        self.assertIn("foundation-approve", unified)
         self.assertIn("environment: foundation-apply", unified)
         self.assertNotIn("foundation-plan.yml", unified)
         self.assertNotIn("foundation-approve.yml", unified)
@@ -692,29 +690,28 @@ class ApplyTranscriptTests(unittest.TestCase):
 
 
 class GatingTopologyTests(unittest.TestCase):
-    """Apply job gating: approve only, no transitive plan dependency."""
+    """Apply job gating: single gate (prove + plan), no dedicated approve job."""
 
     def _read_workflow(self):
         root = Path(__file__).resolve().parents[1]
         return (root / ".github/workflows/foundation.yml").read_text()
 
-    def test_apply_needs_only_approve(self):
-        """Apply job depends solely on approve — no plan or prove."""
+    def test_apply_needs_prove_and_plan(self):
+        """Apply job depends on prove and plan — no dedicated approve job."""
         wf = self._read_workflow()
-        self.assertIn("needs: [approve]", wf)
-        # Verify no "plan" or "prove" appears as a standalone token in needs lines
+        self.assertIn("needs: [prove, plan]", wf)
+        # Verify no dedicated "approve" job exists
+        self.assertNotIn("\n  approve:", wf)
         apply_section = wf[wf.index("apply:"):wf.index("apply:")+2000]
         for line in apply_section.split("\n"):
             stripped = line.strip()
             if stripped.startswith("needs:"):
-                # The needs line should only contain "approve"
-                # Use word-boundary checks to avoid "approve" matching "prove"
                 tokens = stripped.split("[")[1].split("]")[0].split(",") if "[" in stripped else []
                 token_names = [t.strip() for t in tokens]
-                self.assertEqual(token_names, ["approve"])
+                self.assertEqual(token_names, ["prove", "plan"])
 
-    def test_apply_requires_approve_success(self):
-        """Apply if-clause requires needs.approve.result == 'success' only."""
+    def test_apply_requires_prove_and_plan_success(self):
+        """Apply if-clause requires needs.prove.result == 'success' and needs.plan.result == 'success'."""
         wf = self._read_workflow()
         # Extract the apply job's if-clause
         apply_section = wf[wf.index("apply:"):wf.index("apply:")+2000]
@@ -724,15 +721,16 @@ class GatingTopologyTests(unittest.TestCase):
             if stripped.startswith("if:") and "apply:" not in stripped:
                 apply_if = stripped
                 break
-        self.assertIn("needs.approve.result == 'success'", apply_if)
-        self.assertNotIn("needs.plan", apply_if)
+        self.assertIn("needs.prove.result == 'success'", apply_if)
+        self.assertIn("needs.plan.result == 'success'", apply_if)
+        self.assertNotIn("needs.approve", apply_if)
 
     def test_plan_only_for_plan_dispatch(self):
         """Plan job runs for all operations (same-run flow); intent derived from operation."""
         wf = self._read_workflow()
         # Plan job runs regardless of operation — intent is derived in PLAN_INTENT env var
         # The job's `if:` condition no longer gates on plan/destroy-plan operation.
-        plan_section = wf[wf.index("plan:"):wf.index("approve:")]
+        plan_section = wf[wf.index("plan:"):wf.index("apply:")]
         # Plan job should NOT gate on operation type in its if condition (only checks enabled flag)
         self.assertNotIn("github.event.inputs.operation == 'plan'", plan_section)
         # PLAN_INTENT env var should use parenthesized expressions for correct precedence
@@ -745,19 +743,20 @@ class GatingTopologyTests(unittest.TestCase):
         wf = self._read_workflow()
         self.assertNotIn("matrix:", wf)
 
-    def test_no_direct_transitive_plan_dep_on_apply(self):
-        """Apply has no direct or transitive dependency on same-run plan job."""
+    def test_no_dedicated_approve_job(self):
+        """Apply no longer has a separate approve job; single gate after plan."""
         wf = self._read_workflow()
+        self.assertNotIn("\n  approve:", wf)
+        # Verify apply if-clause references prove + plan, not approve
         apply_section = wf[wf.index("apply:"):wf.index("apply:")+2000]
-        lines = apply_section.split("\n")
         apply_if = ""
-        for line in lines:
+        for line in apply_section.split("\n"):
             stripped = line.strip()
             if stripped.startswith("if:") and "apply:" not in stripped:
                 apply_if = stripped
                 break
-        self.assertIn("needs.approve.result", apply_if)
-        self.assertNotIn("needs.plan", apply_if)
+        self.assertIn("needs.prove.result", apply_if)
+        self.assertIn("needs.plan.result", apply_if)
 
 
 class EarlyFailureTranscriptTests(unittest.TestCase):
@@ -1451,10 +1450,10 @@ class WorkflowPlanDiagTests(unittest.TestCase):
     def test_plan_diagnostic_on_always(self):
         """Plan diagnostic upload runs if: always() (like review upload)."""
         wf = self._read_workflow()
-        # Find the plan diagnostic upload block (between review upload and approve:)
+        # Find the plan diagnostic upload block (after review upload, before apply:)
         review_end = wf.index("plan-review.tar.gz.age")
-        approve_start = wf.index("  approve:", review_end)
-        plan_section = wf[review_end:approve_start]
+        apply_start = wf.index("  apply:", review_end)
+        plan_section = wf[review_end:apply_start]
         self.assertIn("if: always()", plan_section)
         self.assertIn("plan-transcript.tar.age", plan_section)
 
@@ -1991,47 +1990,46 @@ class ApprovePlanDependencyTests(unittest.TestCase):
         return (root / ".github/workflows/foundation.yml").read_text()
 
     def test_approve_needs_plan(self):
-        """approve needs [prove, plan] — plan must complete before approval."""
+        """apply job needs [prove, plan] — plan must complete before apply (approve job removed)."""
         wf = self._read_workflow()
-        # Extract the approve job section
-        approve_start = wf.index("  approve:")
-        approve_section = wf[approve_start:approve_start + 1000]
-        self.assertIn("needs: [prove, plan]", approve_section)
+        # Extract the apply job section (approve job was removed)
+        apply_start = wf.index("  apply:")
+        apply_section = wf[apply_start:apply_start + 1000]
+        self.assertIn("needs: [prove, plan]", apply_section)
 
     def test_approve_no_plan_dependency_is_blocker(self):
-        """If approve doesn't depend on plan, operator could approve before plan artifact exists."""
-        wf = self._read_workflow()
-        approve_start = wf.index("  approve:")
-        approve_section = wf[approve_start:approve_start + 1000]
-        # plan MUST be in needs for approve
-        self.assertIn("plan", approve_section)
-
-    def test_apply_needs_only_approve_no_plan(self):
-        """apply needs only [approve] — plan dependency is transitive via approve."""
+        """If apply doesn't depend on plan, operator could apply before plan artifact exists (approve job removed)."""
         wf = self._read_workflow()
         apply_start = wf.index("  apply:")
         apply_section = wf[apply_start:apply_start + 1000]
-        self.assertIn("needs: [approve]", apply_section)
-        # apply should NOT have plan directly in needs
-        self.assertNotIn("needs: [approve, plan]", apply_section)
+        # plan MUST be in needs for apply
+        self.assertIn("plan", apply_section)
+
+    def test_apply_needs_only_approve_no_plan(self):
+        """apply needs [prove, plan] — plan dependency is direct (approve job removed)."""
+        wf = self._read_workflow()
+        apply_start = wf.index("  apply:")
+        apply_section = wf[apply_start:apply_start + 1000]
+        self.assertIn("needs: [prove, plan]", apply_section)
 
     def test_apply_requires_approve_success(self):
-        """apply if-clause: needs.approve.result == 'success' only."""
+        """apply if-clause: needs.prove.result == 'success' && needs.plan.result == 'success' (approve job removed)."""
         wf = self._read_workflow()
         apply_start = wf.index("  apply:")
         apply_section = wf[apply_start:apply_start + 1000]
         # Find the if: clause containing "success"
         for line in apply_section.split("\n"):
             if "success" in line and "if:" in line:
-                self.assertIn("needs.approve.result == 'success'", line)
+                self.assertIn("needs.prove.result == 'success'", line)
+                self.assertIn("needs.plan.result == 'success'", line)
                 break
 
     def test_no_matrix_bypass_in_approve(self):
-        """approve does not use matrix to bypass plan dependency."""
+        """apply does not use matrix to bypass plan dependency (approve job removed)."""
         wf = self._read_workflow()
-        approve_start = wf.index("  approve:")
-        approve_section = wf[approve_start:approve_start + 1000]
-        self.assertNotIn("matrix:", approve_section)
+        apply_start = wf.index("  apply:")
+        apply_section = wf[apply_start:apply_start + 1000]
+        self.assertNotIn("matrix:", apply_section)
 
 
 class ProvenanceRunIntentBlockingTests(unittest.TestCase):
@@ -2248,12 +2246,13 @@ class ApplyWithoutApprovalTests(unittest.TestCase):
         self.assertIn("invalid-receipt", output)
 
     def test_apply_rejects_no_approval_workflow_dependency(self):
-        """apply requires approval_receipt — workflow dependency ensures no bypass."""
+        """apply requires provenance — workflow dependency ensures no bypass."""
         wf = (Path(__file__).resolve().parents[1] / ".github/workflows/foundation.yml").read_text()
-        # apply needs [approve] — no direct path to plan
+        # apply needs [prove, plan] — direct dependencies
         apply_section = wf[wf.index("  apply:"):wf.index("  apply:") + 1000]
-        self.assertIn("needs: [approve]", apply_section)
-        self.assertIn("needs.approve.result == 'success'", apply_section)
+        self.assertIn("needs: [prove, plan]", apply_section)
+        self.assertIn("needs.prove.result == 'success'", apply_section)
+        self.assertIn("needs.plan.result == 'success'", apply_section)
 
 
 class SameRunProvenanceTests(unittest.TestCase):
@@ -3507,7 +3506,7 @@ class FoundationApplyInlineReceiptTests(unittest.TestCase):
         self.assertSetEqual(set(receipt.keys()), EXPECTED_RECEIPT_FIELDS)
         self.assertEqual(receipt["schema_version"], 1)
         self.assertEqual(receipt["approval_repository"], "idejon-lab/platform-configs")
-        self.assertEqual(receipt["approval_environment"], "foundation-approve")
+        self.assertEqual(receipt["approval_environment"], "foundation-apply")
         self.assertEqual(receipt["approval_run_id"], "123")
         self.assertIn("manifest", receipt)
         self.assertIn("int", receipt)
