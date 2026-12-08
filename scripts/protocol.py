@@ -41,6 +41,7 @@ CODE_UNAUTHORISED          = "unauthorised"
 # CLI command phase failures (explicit, not generic unauthorised)
 CODE_COMMAND_INIT = "cli-init-failure"
 CODE_COMMAND_PLAN = "cli-plan-failure"
+CODE_TF_APPLY_FAILED = "terraform-apply-failed"
 
 # Review / diagnostic failures
 CODE_REVIEW_ENCRYPTION = "review-encryption-failed"
@@ -88,6 +89,8 @@ def rejection_code(rejected: Rejected) -> str:
         "wrong approval authority":       CODE_INVALID_RECEIPT_AUTH,
         "receipt belongs to a different run": CODE_INVALID_RECEIPT_RUN,
         "plan, executor or toolchain mismatch": CODE_DIGEST_MISMATCH,
+        "terraform apply failed": CODE_TF_APPLY_FAILED,
+        "import apply failed": CODE_TF_APPLY_FAILED,
         "approval expired or clock invalid": CODE_PLAN_EXPIRED,
         "immutable replay protection not verified": CODE_RETENTION_WRITE,
         "approval expired before claim":  CODE_PLAN_EXPIRED,

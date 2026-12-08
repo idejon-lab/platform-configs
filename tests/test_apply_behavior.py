@@ -130,7 +130,7 @@ class MissingManifestTests(unittest.TestCase):
              patch("pipeline.consume"), \
              patch("pipeline.configure"), \
              patch("pipeline.terraform_init"), \
-             patch("pipeline.child", return_value=b'{"terraform_version":"1.17.2"}'), \
+             patch("pipeline.child_nonzero", return_value=0), \
              patch("pipeline._finalizer"), \
              patch("pipeline.RUNTIME", rt_dir), \
              patch("pipeline.target_digest", return_value="f" * 64), \
@@ -174,7 +174,7 @@ class MissingManifestTests(unittest.TestCase):
              patch("pipeline.consume"), \
              patch("pipeline.configure"), \
              patch("pipeline.terraform_init"), \
-             patch("pipeline.child", return_value=b'{"terraform_version":"1.17.2"}'), \
+             patch("pipeline.child_nonzero", return_value=0), \
              patch("pipeline._finalizer"), \
              patch("pipeline.RUNTIME", rt_dir), \
              patch("pipeline.target_digest", return_value="f" * 64), \
@@ -227,7 +227,8 @@ class MissingManifestTests(unittest.TestCase):
              patch("pipeline.consume"), \
              patch("pipeline.configure"), \
              patch("pipeline.terraform_init"), \
-             patch("pipeline.child", return_value=b'{"terraform_version":"1.17.2"}'), \
+             patch("pipeline.child_nonzero", return_value=0), \
+             patch("pipeline._verify_age_recipient"), \
              patch("pipeline._finalizer"), \
              patch("pipeline.RUNTIME", rt_dir), \
              patch("pipeline.target_digest", return_value="f" * 64), \
@@ -282,7 +283,7 @@ class MissingManifestTests(unittest.TestCase):
              patch("pipeline.consume"), \
              patch("pipeline.configure"), \
              patch("pipeline.terraform_init"), \
-             patch("pipeline.child", return_value=b'{"terraform_version":"1.17.2"}'), \
+             patch("pipeline.child_nonzero", return_value=0), \
              patch("pipeline._finalizer"), \
              patch("pipeline.RUNTIME", rt_dir), \
              patch("pipeline.target_digest", return_value="f" * 64), \
@@ -507,7 +508,8 @@ class SingleGateAndDiagnosticsTests(unittest.TestCase):
              patch("pipeline.consume", side_effect=mock_consume), \
              patch("pipeline.configure"), \
              patch("pipeline.terraform_init"), \
-             patch("pipeline.child", return_value=b'{"terraform_version":"1.17.2"}'), \
+             patch("pipeline.child_nonzero", return_value=0), \
+             patch("pipeline._verify_age_recipient"), \
              patch("pipeline._finalizer"), \
              patch("pipeline.RUNTIME", rt_dir), \
              patch("pipeline.target_digest", return_value="f" * 64), \
