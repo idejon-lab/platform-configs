@@ -226,7 +226,7 @@ def plan_json_has_one_import(plan_json, address, *, importing_id=None):
     return True
 
 
-def _create_import_config(import_address, import_resource_id):
+def _create_import_config(import_address, import_resource_id, *, config_dir=None):
     """Create a temporary Terraform import configuration file (.tf.json).
 
     Generates a validated .tf.json containing:
@@ -236,6 +236,8 @@ def _create_import_config(import_address, import_resource_id):
     Args:
         import_address: The Terraform resource address.
         import_resource_id: The Azure resource ID.
+        config_dir: Target directory (default=RUNTIME for apply-side;
+                    use ROOT / "roots/foundation" for plan-side).
 
     Returns:
         Path to the created config file.
@@ -260,7 +262,8 @@ def _create_import_config(import_address, import_resource_id):
             }
         ],
     }
-    config_file = RUNTIME / "import_config.tf.json"
+    target = config_dir if config_dir is not None else RUNTIME
+    config_file = target / "import_config.tf.json"
     config_file.write_text(json.dumps(config, indent=2))
     # Validate: verify it's parseable JSON with required keys.
     parsed = json.loads(config_file.read_text())
@@ -285,9 +288,13 @@ def do_import(config, intent):
 
     1. Reads IMPORT_ADDRESS and IMPORT_RESOURCE_ID from environment.
     2. Validates both via env (no shell injection).
-    3. Reads the saved plan.tfplan and verifies plan JSON.
+    3. Reads the saved plan.tfplan and verifies plan JSON from binary.
     4. Applies using the same saved plan (no replan).
     5. Retains encrypted transcript on nonzero exit.
+
+    Note: Config creation is handled at plan-time (plan() invokes
+    _create_import_config with roots/foundation as target).  This
+    apply-side path revalidates from the verified saved binary only.
 
     Args:
         config: Bootstrap config dict.
@@ -303,10 +310,6 @@ def do_import(config, intent):
     addr = validate_import_address(import_address)
     rid = validate_import_resource_id(import_resource_id)
 
-    # Create temporary import configuration before plan/apply.
-    # Validated HCL-compatible .tf.json; cleaned up finally.
-    import_config_file = _create_import_config(addr, rid)
-
     log = RUNTIME / "apply.log"
     azure = Azure(config, "foundation_apply")
 
@@ -314,7 +317,7 @@ def do_import(config, intent):
     plans_store = azure.store(a["plans_container"])
     key = run_key(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])
 
-    # Read plan bytes and plan JSON
+    # Read plan bytes and plan JSON from the verified saved binary.
     try:
         plan_bytes = plans_store.read(key + "/plan.tfplan")
     except (FileNotFoundError, RemoteHTTPFailure, Exception):
@@ -326,8 +329,7 @@ def do_import(config, intent):
     except (json.JSONDecodeError, FileNotFoundError, Exception):
         raise Rejected("invalid plan JSON") from None
 
-    # Verify plan JSON proves exactly one import for the matching address
-    # and that importing.id equals the validated Azure resource ID.
+    # Revalidate import from verified saved binary (never replan).
     plan_json_has_one_import(plan_json, addr, importing_id=rid)
 
     # Validate manifest and intent
@@ -907,18 +909,53 @@ def _display_import_block(parsed):
 
 
 def plan(config, intent):
+    """Execute terraform plan with optional import validation.
+
+    When intent == "import":
+    - Validates IMPORT_ADDRESS and IMPORT_RESOURCE_ID from environment.
+    - Creates an exclusive temporary .tf.json inside roots/foundation
+      (the actual Terraform root), not in .runtime.
+    - Calls plan_json_has_one_import() on JSON derived from the binary
+      BEFORE any saved-plan publish or encrypted review.
+    - Cleans up the temporary config file in finally.
+
+    Normal plan flow is unchanged; import adds validation and config
+    creation without replanning.
+    """
     log = RUNTIME / "terraform.log"
     azure = Azure(config, "foundation_plan")
     store = azure.store(config["artifact_storage"]["plans_container"])
     key = run_key(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])
     manifest = None
+    import_config_file = None  # Track for cleanup in finally
     try:
         configure(config, "foundation_plan")
         terraform_init(log)
+
+        # ── import intent: validate dispatch + create config in roots/foundation ──
+        if intent == "import":
+            import_address = os.environ.get("IMPORT_ADDRESS", "")
+            import_resource_id = os.environ.get("IMPORT_RESOURCE_ID", "")
+            addr = validate_import_address(import_address)
+            rid = validate_import_resource_id(import_resource_id)
+            # Create exclusive temp .tf.json INSIDE roots/foundation directory.
+            import_config_file = _create_import_config(addr, rid, config_dir=ROOT / "roots/foundation")
+
         planfile = RUNTIME / "plan.tfplan"
         child(["terraform", "-chdir=roots/foundation", "plan", "-input=false", "-no-color", "-lock-timeout=60s", "-var-file=" + str(RUNTIME / "foundation.tfvars.json"), "-out=" + str(planfile)], log)
         raw_json = child(["terraform", "-chdir=roots/foundation", "show", "-json", str(planfile)], RUNTIME / "show.log")
         parsed = json.loads(raw_json)
+
+        # ── import intent: validate the plan JSON BEFORE publish ──
+        if intent == "import":
+            import_address = os.environ.get("IMPORT_ADDRESS", "")
+            import_resource_id = os.environ.get("IMPORT_RESOURCE_ID", "")
+            addr = validate_import_address(import_address)
+            rid = validate_import_resource_id(import_resource_id)
+            # plan_json_has_one_import verifies: exactly one import at the
+            # matching address, importing.id matches the validated Azure ID,
+            # no out-of-scope mutations.  Raises Rejected on mismatch.
+            plan_json_has_one_import(parsed, addr, importing_id=rid)
 
         counts = plan_counts(parsed)
         now = datetime.now(timezone.utc)
@@ -948,6 +985,9 @@ def plan(config, intent):
                 pass  # manifest already validated before this point
         except Exception:
             pass
+        # Clean up the import config file if we created one.
+        if import_config_file is not None:
+            _cleanup_import_config(import_config_file)
         _finalizer(store, key, log, manifest, operation="plan")
 
 def approval(config, expected_path, intent):
