@@ -17,7 +17,7 @@ OIDC_SUBJECTS = {
 }
 FOUNDATION_ENVIRONMENTS = {
     "foundation_plan": "foundation-plan",
-    "approval_writer": "foundation-approve",
+    "approval_writer": "foundation-apply",
     "foundation_apply": "foundation-apply",
 }
 

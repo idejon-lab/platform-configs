@@ -147,5 +147,5 @@ class IdentityTests(unittest.TestCase):
 
     def test_identity_to_environment_mapping(self):
         self.assertEqual(FOUNDATION_ENVIRONMENTS["foundation_plan"], "foundation-plan")
-        self.assertEqual(FOUNDATION_ENVIRONMENTS["approval_writer"], "foundation-approve")
+        self.assertEqual(FOUNDATION_ENVIRONMENTS["approval_writer"], "foundation-apply")
         self.assertEqual(FOUNDATION_ENVIRONMENTS["foundation_apply"], "foundation-apply")

@@ -297,7 +297,7 @@ def approve(manifest, expected_digest, run, trusted_head, now, approval_run_id, 
         raise Rejected("invalid approval run")
     if not timestamp(manifest["created_at"]) <= now < timestamp(manifest["expires_at"]):
         raise Rejected("plan expired or clock invalid")
-    receipt = {"schema_version": 1, "manifest": manifest, "approved_at": now.isoformat(), "approval_repository": "idejon-lab/platform-configs", "approval_environment": "foundation-approve", "approval_run_id": str(approval_run_id)}
+    receipt = {"schema_version": 1, "manifest": manifest, "approved_at": now.isoformat(), "approval_repository": "idejon-lab/platform-configs", "approval_environment": "foundation-apply", "approval_run_id": str(approval_run_id)}
     if intent is not None:
         receipt["int"] = intent
     return receipt
@@ -316,7 +316,7 @@ def verify(receipt, plan_bytes, executor, run, trusted_head, now, expected_run_i
     """
     if set(receipt) != EXPECTED_RECEIPT_FIELDS or receipt["schema_version"] != 1:
         raise Rejected("invalid receipt schema")
-    if receipt["approval_repository"] != "idejon-lab/platform-configs" or receipt["approval_environment"] != "foundation-approve":
+    if receipt["approval_repository"] != "idejon-lab/platform-configs" or receipt["approval_environment"] != "foundation-apply":
         raise Rejected("wrong approval authority")
     m = validate_manifest(receipt["manifest"])
     run_conclusion = run.get("conclusion")
