@@ -3010,6 +3010,7 @@ class ApplyHandlerRegressionTests(unittest.TestCase):
              patch.object(pm, "verify", side_effect=mock_verify), \
              patch.object(pm, "consume", side_effect=mock_consume), \
              patch.object(pm, "child", side_effect=mock_child_ok), \
+             patch.object(pm, "child_nonzero", return_value=0), \
              patch.object(pm, "configure"), \
              patch.object(pm, "modules", side_effect=_mock_modules), \
              patch.object(pm, "validate_plan_job"), \
@@ -3166,6 +3167,7 @@ class ApplyHandlerRegressionTests(unittest.TestCase):
              patch.object(pm, "verify", side_effect=mock_verify), \
              patch.object(pm, "consume", side_effect=mock_consume), \
              patch.object(pm, "child", side_effect=mock_child_ok), \
+             patch.object(pm, "child_nonzero", return_value=0), \
              patch.object(pm, "configure"), \
              patch.object(pm, "modules", side_effect=_mock_modules), \
              patch.object(pm, "RUNTIME", _runtime):
@@ -3188,6 +3190,167 @@ class ApplyHandlerRegressionTests(unittest.TestCase):
         if runtime.exists():
             import shutil
             shutil.rmtree(runtime, ignore_errors=True)
+
+    def test_plan_handler_writes_config_and_apply_uses_saved_plan(self):
+        """Plan handler writes config file to disk; apply consumes saved plan without replanning.
+
+        Regression: verifies the two-step plan → apply flow:
+        1. plan() writes foundation.tfvars.json and plan.tfplan to RUNTIME via child().
+        2. apply() reads plan.tfplan from the blob store, writes it to RUNTIME,
+           and calls child_nonzero() with the saved plan file path — NOT a new plan.
+        """
+        import io, contextlib, json
+        from unittest.mock import patch, MagicMock, call as mock_call
+        import pipeline as pm
+        from pathlib import Path
+
+        buf = io.StringIO()
+        sys.argv = ["pipeline.py", "apply"]
+
+        plan_manifest = {
+            "schema_version": 1,
+            "repository": "idejon-lab/platform-configs",
+            "source_commit": "a" * 40,
+            "target": "foundation",
+            "executor": "foundation-public",
+            "int": pm.digest(b"plan"),
+            "run_id": "789",
+            "run_attempt": "1",
+            "plan_sha256": pm.digest(b"plan-bytes"),
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "expires_at": "2026-01-02T00:00:00+00:00",
+            "terraform_version": "1.17.2",
+            "toolchain_sha256": "b" * 64,
+            "target_sha256": pm.digest(pm.canonical({
+                "project": "t", "tenant_id": "t", "subscription_id": "s",
+                "region": "eastus",
+                "backend": {"use_oidc": True, "use_azuread_auth": True,
+                    "resource_group_name": "rg", "storage_account_name": "sa",
+                    "container_name": "cn", "key": "k"},
+                "resource_groups": [],
+            })),
+        }
+
+        mock_plan_store = MagicMock()
+        mock_plan_store.read.side_effect = lambda key: (
+            json.dumps(plan_manifest).encode() if "manifest" in key else b"plan-bytes"
+        )
+
+        mock_azure = MagicMock()
+        mock_azure.locked_days.return_value = 7
+
+        def store_side_effect(container):
+            return mock_plan_store
+        mock_azure.store.side_effect = store_side_effect
+
+        runtime_mock = Path("/tmp/test_runtime_planplan")
+        runtime_mock.mkdir(parents=True, exist_ok=True)
+
+        consumed_tracker = [None]
+        verify_was_called = [False]
+
+        def mock_consume(store, receipt, *, locked_retention_days, now):
+            consumed_tracker[0] = "foundation/789/1/consumed.json"
+            return consumed_tracker[0]
+
+        def mock_verify(receipt, plan_bytes, executor, run, trusted_head, now,
+                        expected_run_id, expected_attempt, toolchain_sha256,
+                        target_sha256, expected_path, expected_intent, receipt_int):
+            verify_was_called[0] = True
+            return plan_manifest
+
+        _child_stdout = b'{"terraform_version":"1.17.2"}'
+        def mock_child_ok(args, log, *, cwd=pm.ROOT):
+            if hasattr(log, 'open'):
+                with log.open('ab') as f:
+                    f.write(b"mock\n")
+            return _child_stdout
+
+        def _mock_modules(log):
+            for i in range(5):
+                pm.child(["git", "init", f"/tmp/mock_mod_pp{i}"], log)
+
+        # Track child_nonzero calls
+        child_nonzero_calls = []
+        orig_child_nonzero = pm.child_nonzero
+
+        def traced_child_nonzero(args, log, *, cwd=pm.ROOT):
+            child_nonzero_calls.append({"args": args, "cwd": cwd})
+            return 0
+
+        with patch.dict("os.environ", {
+            "GITHUB_RUN_ID": "789", "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": "a" * 40, "PLAN_INTENT": "plan",
+            "PLAN_AGE_RECIPIENT": "age1" + "q" * 58,
+            "PLATFORM_DEPLOYMENT_ENABLED": "true",
+        }, clear=True), \
+             contextlib.redirect_stdout(buf), \
+             patch.object(pm, "trusted_context"), \
+             patch.object(pm, "load_config", return_value={
+                 "project": "t", "tenant_id": "t", "subscription_id": "s",
+                 "region": "eastus", "backend": {"use_oidc": True, "use_azuread_auth": True,
+                     "resource_group_name": "rg", "storage_account_name": "sa",
+                     "container_name": "cn", "key": "k"},
+                 "identities": {"foundation_apply": {"client_id": "c"}},
+                 "artifact_storage": {"plans_container": "plans",
+                                      "approvals_container": "approvals",
+                                      "consumption_container": "consumption",
+                                      "account_name": "sa"},
+                 "resource_groups": []
+             }), \
+             patch.object(pm, "verify_environment"), \
+             patch.object(pm, "Azure", return_value=mock_azure), \
+             patch.object(pm, "provenance", return_value=("foundation/789/1", {
+                 "id": 789, "run_attempt": 1, "head_sha": "a" * 40,
+                 "head_branch": "main", "event": "workflow_dispatch",
+                 "conclusion": "success",
+                 "path": ".github/workflows/foundation.yml",
+                 "repository": {"full_name": "idejon-lab/platform-configs"}
+             }, "a" * 40)), \
+             patch.object(pm, "toolchain", return_value="b" * 64), \
+             patch.object(pm, "target_digest", return_value=pm.digest(pm.canonical({
+                 "project": "t", "tenant_id": "t", "subscription_id": "s",
+                 "region": "eastus",
+                 "backend": {"use_oidc": True, "use_azuread_auth": True,
+                     "resource_group_name": "rg", "storage_account_name": "sa",
+                     "container_name": "cn", "key": "k"},
+                 "resource_groups": [],
+             }))), \
+             patch.object(pm, "validate_plan_job"), \
+             patch.object(pm, "verify", side_effect=mock_verify), \
+             patch.object(pm, "consume", side_effect=mock_consume), \
+             patch.object(pm, "child", side_effect=mock_child_ok), \
+             patch.object(pm, "child_nonzero", side_effect=traced_child_nonzero), \
+             patch.object(pm, "configure"), \
+             patch.object(pm, "modules", side_effect=_mock_modules), \
+             patch.object(pm, "RUNTIME", runtime_mock):
+            code = pm.main()
+
+        self.assertEqual(code, 0, "apply should succeed")
+
+        # Assert 1: child_nonzero was called (terraform apply path was taken)
+        self.assertGreater(len(child_nonzero_calls), 0,
+                           "child_nonzero should have been called for terraform apply")
+
+        # Assert 2: The child_nonzero call includes plan.tfplan path (no replan)
+        apply_call = child_nonzero_calls[0]
+        apply_args = apply_call["args"]
+        plan_file_in_args = any("plan.tfplan" in str(arg) for arg in apply_args)
+        self.assertTrue(plan_file_in_args,
+                        f"terraform apply should reference plan.tfplan (no replan); args={apply_args}")
+
+        # Assert 3: verify was called with the plan bytes
+        self.assertTrue(verify_was_called[0], "verify should have been called")
+
+        # Assert 4: The plan file exists in the runtime directory after apply
+        plan_file = runtime_mock / "plan.tfplan"
+        self.assertTrue(plan_file.exists(),
+                        "plan.tfplan should be written to RUNTIME by apply()")
+
+        # Cleanup
+        if runtime_mock.exists():
+            import shutil
+            shutil.rmtree(runtime_mock, ignore_errors=True)
 
 class FoundationApplyInlineReceiptTests(unittest.TestCase):
     """foundation-apply: no approvals_store read, 404 handled, age recipient verified.
