@@ -891,6 +891,7 @@ class ImportNonzeroExitBehaviorTests(unittest.TestCase):
             mock_rt.exists.return_value = True
             mock_rt.read_bytes.return_value = b"plan bytes"
             mock_rt.__truediv__ = make_path
+            mock_rt.mkdir.side_effect = lambda *a, **kw: Path("/tmp/runtime").mkdir(parents=True, exist_ok=True)
 
             mock_store = MagicMock()
             mock_store.read.side_effect = lambda key: (
