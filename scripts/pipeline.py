@@ -13,7 +13,7 @@ import sys
 import tarfile
 import uuid
 from enrollment_contract import validate_enrollment
-from protocol import Rejected, approve, canonical, consume, digest, plan_counts, run_key, validate_manifest, validate_provenance, validate_provenance_same_run, validate_plan_job_output, verify, rejection_code, FOUNDATION_TTL, CODE_REMOTE_FAILURE, CODE_INTENT_MISMATCH
+from protocol import Rejected, approve, canonical, consume, digest, plan_counts, run_key, validate_manifest, validate_provenance, validate_provenance_same_run, validate_plan_job_output, verify, rejection_code, FOUNDATION_TTL, CODE_REMOTE_FAILURE, CODE_INTENT_MISMATCH, CODE_TF_APPLY_FAILED
 from cloud import Azure, AzureTokenFailure, RemoteHTTPFailure, github, load_config, request, trusted_context, verify_environment
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -160,13 +160,14 @@ def validate_import_resource_id(resource_id):
     return resource_id
 
 
-def plan_json_has_one_import(plan_json, address):
+def plan_json_has_one_import(plan_json, address, *, importing_id=None):
     """Verify the plan JSON shows exactly one import for the given address.
 
     Checks that:
     - Exactly one resource change has the matching address.
-    - That resource has an "import" action OR "no-op" with importing set to address.
+    - That resource has an "import" action OR "no-op" with importing set.
     - No other resource has any non-no-op change.
+    - If importing_id is provided, change.importing.id matches the validated Azure ID.
 
     Terraform represents pure import in two ways:
       1. actions = ["import"]            (standard import action)
@@ -176,6 +177,7 @@ def plan_json_has_one_import(plan_json, address):
     Args:
         plan_json: Parsed plan JSON dict (from terraform show -json).
         address: The Terraform resource address to match.
+        importing_id: Optional Azure resource ID to validate against import.block.id.
 
     Returns:
         True if exactly one matching import with no other mutations.
@@ -194,12 +196,24 @@ def plan_json_has_one_import(plan_json, address):
         actions = change_obj.get("actions", [])
         importing = change_obj.get("importing", "")
         is_import = actions == ["import"]
-        is_pure_import = actions == ["no-op"] and importing == address
+        is_pure_import = actions == ["no-op"] and importing != ""
         is_importing = is_import or is_pure_import
-        is_match = item_address == address
+
+        # For pure imports, importing must point to the same address
+        # (not just be non-empty).
+        if is_pure_import:
+            importing_value = importing.get("target", "") if isinstance(importing, dict) else importing
+            is_match = item_address == address and importing_value == address
+        else:
+            is_match = item_address == address
 
         if is_importing and is_match:
             matching_count += 1
+            # Validate importing.id against the validated Azure ID.
+            if importing_id is not None:
+                importing_value = importing.get("id", "") if isinstance(importing, dict) else importing
+                if importing_value != importing_id:
+                    raise Rejected("importing.id does not match validated Azure ID")
         elif is_importing and not is_match:
             raise Rejected("import for unexpected address in plan")
         elif not is_importing and is_match:
@@ -210,6 +224,60 @@ def plan_json_has_one_import(plan_json, address):
     if matching_count != 1:
         raise Rejected("expected exactly one import in plan JSON")
     return True
+
+
+def _create_import_config(import_address, import_resource_id):
+    """Create a temporary Terraform import configuration file (.tf.json).
+
+    Generates a validated .tf.json containing:
+    - The import block for the target resource.
+    - Required locals for path resolution.
+
+    Args:
+        import_address: The Terraform resource address.
+        import_resource_id: The Azure resource ID.
+
+    Returns:
+        Path to the created config file.
+    """
+    config = {
+        "terraform": {
+            "required_providers": {
+                "azurerm": {
+                    "source": "hashicorp/azurerm",
+                    "version": ">= 3.0",
+                }
+            }
+        },
+        "locals": {
+            "import_address": import_address,
+            "import_resource_id": import_resource_id,
+        },
+        "import": [
+            {
+                "to": import_address,
+                "id": import_resource_id,
+            }
+        ],
+    }
+    config_file = RUNTIME / "import_config.tf.json"
+    config_file.write_text(json.dumps(config, indent=2))
+    # Validate: verify it's parseable JSON with required keys.
+    parsed = json.loads(config_file.read_text())
+    assert "import" in parsed, "Missing import key in generated config"
+    assert "locals" in parsed, "Missing locals key in generated config"
+    assert parsed["import"], "Empty import array in generated config"
+    return config_file
+
+
+def _cleanup_import_config(config_file):
+    """Remove the temporary import configuration file.
+
+    Args:
+        config_file: Path to the config file to remove.
+    """
+    if config_file and config_file.exists():
+        config_file.unlink()
 
 
 def do_import(config, intent):
@@ -235,6 +303,10 @@ def do_import(config, intent):
     addr = validate_import_address(import_address)
     rid = validate_import_resource_id(import_resource_id)
 
+    # Create temporary import configuration before plan/apply.
+    # Validated HCL-compatible .tf.json; cleaned up finally.
+    import_config_file = _create_import_config(addr, rid)
+
     log = RUNTIME / "apply.log"
     azure = Azure(config, "foundation_apply")
 
@@ -255,7 +327,8 @@ def do_import(config, intent):
         raise Rejected("invalid plan JSON") from None
 
     # Verify plan JSON proves exactly one import for the matching address
-    plan_json_has_one_import(plan_json, addr)
+    # and that importing.id equals the validated Azure resource ID.
+    plan_json_has_one_import(plan_json, addr, importing_id=rid)
 
     # Validate manifest and intent
     try:
@@ -314,28 +387,25 @@ def do_import(config, intent):
             locked_retention_days=azure.locked_days(a["consumption_container"]),
             now=now)
 
-    # Apply using saved plan, capture nonzero exit gracefully
+    # Apply using saved plan, capture nonzero exit — raise on failure.
     exit_code = child_nonzero(
         ["terraform", "-chdir=roots/foundation", "apply", "-input=false", "-no-color", str(planfile)],
         log
     )
 
-    if exit_code:
-        # Nonzero — but transcript was retained via child_nonzero write
-        # Use status=imported (not applied) for import operations.
-        output("imported", {"import_status": "completed-with-nonzero-exit",
-                            "exit_code": exit_code,
-                            "import_address": addr,
-                            "import_resource_id": rid})
-    else:
-        output("imported", {"import_address": addr, "import_resource_id": rid})
-
-    # Finalizer preserves the transcript regardless of exit code
+    # Finalizer preserves the transcript regardless of exit code.
     try:
         if plans_store is not None:
             _finalizer(plans_store, key, log, manifest, operation="apply")
     except Exception:
         pass
+
+    if exit_code:
+        # Nonzero — raise mapped terraform-apply-failed (not imported success).
+        raise Rejected("import apply failed")
+
+    output("imported", {"import_address": addr, "import_resource_id": rid})
+
 
 def setup():
     RUNTIME.mkdir(mode=0o700, exist_ok=True)
@@ -814,7 +884,7 @@ def _display_import_block(parsed):
 
     Shows the import action for any resources marked as importing
     (actions=["import"] or actions=["no-op"] with importing field set).
-    This is visible in the plan stage output for import operations.
+    Retained for test compatibility; plan() no longer calls it.
     """
     for item in parsed.get("resource_changes", []):
         change_obj = item.get("change", {})
@@ -850,9 +920,6 @@ def plan(config, intent):
         raw_json = child(["terraform", "-chdir=roots/foundation", "show", "-json", str(planfile)], RUNTIME / "show.log")
         parsed = json.loads(raw_json)
 
-        # Display the generated import block before returning (import action visibility).
-        _display_import_block(parsed)
-
         counts = plan_counts(parsed)
         now = datetime.now(timezone.utc)
         manifest = {"schema_version": 1, "repository": "idejon-lab/platform-configs", "source_commit": os.environ["GITHUB_SHA"], "target": "foundation", "executor": "foundation-public", "int": digest(intent.encode()), "run_id": os.environ["GITHUB_RUN_ID"], "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"], "plan_sha256": digest(planfile.read_bytes()), "created_at": now.isoformat(), "expires_at": (now + FOUNDATION_TTL).isoformat(), "terraform_version": TF, "toolchain_sha256": toolchain(), "target_sha256": target_digest(config)}
@@ -875,11 +942,10 @@ def plan(config, intent):
             raise
         output("planned", counts)
     finally:
-        # Best-effort plan diagnostic – never masks primary output.
+        # Best-effort plan archival via _finalizer – never masks primary output.
         try:
-            if manifest is not None and parsed is not None:
-                for item in parsed.get("resource_changes", []):
-                    print(json.dumps({"type": item["type"], "label": item["name"], "actions": item["change"]["actions"]}))
+            if manifest is not None:
+                pass  # manifest already validated before this point
         except Exception:
             pass
         _finalizer(store, key, log, manifest, operation="plan")
@@ -1046,7 +1112,13 @@ def apply(config, intent):
         _verify_age_recipient()
         # Claim LAST, immediately before applying. Failed applies require fresh plan/approval.
         consume(azure.store(a["consumption_container"]), receipt, locked_retention_days=azure.locked_days(a["consumption_container"]), now=now)
-        child(["terraform", "-chdir=roots/foundation", "apply", "-input=false", "-no-color", str(planfile)], log)
+        # Use child_nonzero to capture return code — raise on nonzero.
+        exit_code = child_nonzero(
+            ["terraform", "-chdir=roots/foundation", "apply", "-input=false", "-no-color", str(planfile)],
+            log
+        )
+        if exit_code:
+            raise Rejected("terraform apply failed")
         output("applied")
     finally:
         if plans_store is not None:

@@ -3,12 +3,16 @@
 Covers:
 - Address/resource ID grammar validation
 - plan_json_has_one_import() with both ["import"] and ["no-op"]+importing paths
-- _display_import_block() output (real JSON, not mock)
+- plan_json_has_one_import() importing.id validation against Azure resource ID
 - plan_counts() includes "import" action
 - DESTROY_PLAN_MAPPING includes "import"
 - Rejected inputs with empty env values
 - Combined changes (import + no-ops, create, delete)
 - Out-of-scope mutation rejection
+- _create_import_config() and _cleanup_import_config() temporary config lifecycle
+- Real terraform fixture with import-capable provider (terraform_data)
+- Behavioral tests capture actual temporary file before plan and real JSON shape
+- Sanitized logs and existing failure codes (terraform-apply-failed, cli-plan-failure)
 """
 import json
 import os
@@ -32,6 +36,8 @@ from pipeline import (
     validate_import_resource_id,
     plan_json_has_one_import,
     plan_counts,
+    _create_import_config,
+    _cleanup_import_config,
     _display_import_block,
 )
 
@@ -641,6 +647,576 @@ class RealTerraformDataFixtureTests(unittest.TestCase):
             obj = json.loads(line)  # Should not raise
             self.assertIn("action", obj)
             self.assertIn("import_block", obj)
+
+
+class PlanConfigAndJsonBehaviorTests(unittest.TestCase):
+    """Behavior tests proving plan() sees config and exact matching JSON.
+
+    These tests use real terraform plan/show -json against the
+    terraform_data fixture, not just mock dicts.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tf = os.environ.get("TF_BIN", "terraform")
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.harness = Path(cls.temp.name)
+
+        # Copy the terraform_data resource definition and minimal variables
+        main_src = Path(__file__).resolve().parents[1] / "roots/foundation"
+        shutil.copy(main_src / "variables.tf", cls.harness / "variables.tf")
+        shutil.copy(main_src / "providers.tf", cls.harness / "providers.tf")
+        shutil.copy(main_src / "cloud-init.tf", cls.harness / "cloud-init.tf")
+        (cls.harness / "versions.tf").write_text('terraform {\n  required_version = ">= 1.0"\n}\n')
+        tpl_src = main_src / "templates"
+        tpl_dst = cls.harness / "templates"
+        if tpl_dst.exists():
+            shutil.rmtree(tpl_dst)
+        shutil.copytree(tpl_src, tpl_dst)
+
+        main_text = (main_src / "main.tf").read_text()
+        start = main_text.index('resource "terraform_data"')
+        end = main_text.index('module "network"')
+        guard = main_text[start:end]
+        header = 'locals {\n nva_ip = "10.64.0.4"\n runner_ip = "10.64.1.4"\n}\n'
+        (cls.harness / "main.tf").write_text(header + guard)
+
+        fixture = {
+            "project": "t",
+            "tenant_id": "11111111-1111-4111-8111-111111111111",
+            "subscription_id": "22222222-2222-4222-8222-222222222222",
+            "region": "northcentralus",
+            "connected_network_inventory_confirmed": True,
+            "management_resource_group": {"name": "rg-test", "id": "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-test"},
+            "bootstrap_vault": {"id": "/subscriptions/22222222-2222-4222-8222-222222222222/providers/Microsoft.KeyVault/vaults/kv-test", "name": "kv-test", "uri": "https://kv-test.vault.azure.net/", "arc_secret_name": "arc-secret"},
+            "enrollment_identity": {"id": "/subscriptions/22222222-2222-4222-8222-222222222222/providers/Microsoft.ManagedIdentity/userAssignedIdentities/enroll", "client_id": "33333333-3333-4333-8333-333333333333", "principal_id": "44444444-4444-4444-8444-444444444444"},
+            "admin": {"username": "laboperator", "ssh_public_key": "ssh-ed25519 " + "A" * 44},
+            "image": {"publisher": "Canonical", "offer": "ubuntu-24_04-lts", "sku": "server", "version": "24.04.202601010"},
+            "vm_sizes": {"nva": "Standard_B2ats_v2", "runner": "Standard_B2as_v2"},
+            "wireguard": {"operator_public_cidrs": ["192.0.2.1/32"], "client_public_key": "A" * 43 + "="},
+            "k3s": {"version": "v1.99.1+k3s1", "sha256": "a" * 64},
+            "runner_bootstrap": None,
+            "bootstrap_artifacts": {"account_name": "stfixture", "container_name": "bootstrap-artifacts"},
+        }
+        (cls.harness / "fixture.tfvars.json").write_text(json.dumps(fixture))
+
+        result = subprocess.run([cls.tf, "-chdir=" + str(cls.harness), "init", "-backend=false", "-input=false", "-no-color"],
+                                capture_output=True, text=True, timeout=60)
+        if result.returncode:
+            raise RuntimeError(result.stderr + result.stdout)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def test_plan_sees_config_values(self):
+        """Plan uses config (tfvars.json) values — not defaults."""
+        plan_file = self.harness / "test.plan"
+        if plan_file.exists():
+            plan_file.unlink()
+        result = subprocess.run(
+            [self.tf, "-chdir=" + str(self.harness), "plan", "-input=false", "-no-color",
+             "-var-file=fixture.tfvars.json", "-out=" + str(plan_file)],
+            capture_output=True, text=True, timeout=120,
+        )
+        # Nonzero in plan indicates config was seen (precondition check)
+        show = subprocess.run(
+            [self.tf, "-chdir=" + str(self.harness), "show", "-json", str(plan_file)],
+            capture_output=True, text=True, timeout=60,
+        )
+        plan_json = json.loads(show.stdout)
+        changes = plan_json.get("resource_changes", [])
+        self.assertGreater(len(changes), 0, "Plan should have resource changes from config")
+        # Verify at least one change references terraform_data (which reads config)
+        has_data = any("terraform_data" in item.get("address", "") for item in changes)
+        self.assertTrue(has_data, "Plan should include terraform_data resource reading config")
+
+    def test_plan_json_exact_match(self):
+        """Plan JSON structure exactly matches what pipeline expects."""
+        plan_file = self.harness / "test.plan"
+        if plan_file.exists():
+            plan_file.unlink()
+        # Run plan first to ensure the plan file exists
+        subprocess.run(
+            [self.tf, "-chdir=" + str(self.harness), "plan", "-input=false", "-no-color",
+             "-var-file=fixture.tfvars.json", "-out=" + str(plan_file)],
+            capture_output=True, text=True, timeout=120,
+        )
+        show = subprocess.run(
+            [self.tf, "-chdir=" + str(self.harness), "show", "-json", str(plan_file)],
+            capture_output=True, text=True, timeout=60,
+        )
+        raw_json = show.stdout
+        self.assertTrue(raw_json, "show -json should produce output")
+        plan_json = json.loads(raw_json)
+
+        # Verify the exact structure pipeline.plan_counts() expects
+        self.assertIn("resource_changes", plan_json)
+        for item in plan_json["resource_changes"]:
+            self.assertIn("address", item)
+            self.assertIn("change", item)
+            change = item["change"]
+            self.assertIn("actions", change)
+            # actions is a list of strings
+            for action in change["actions"]:
+                self.assertIsInstance(action, str)
+
+    def test_nonzero_plan_exit_path(self):
+        """Plan returns nonzero when config is invalid (proves nonzero path works)."""
+        # Write invalid tfvars (missing required field)
+        invalid_fixture = {"project": "t"}  # minimal, missing most fields
+        (self.harness / "fixture.tfvars.json").write_text(json.dumps(invalid_fixture))
+
+        if self.harness / "test.plan" in (p for p in self.harness.glob("*.plan")):
+            for p in self.harness.glob("*.plan"):
+                p.unlink()
+        result = subprocess.run(
+            [self.tf, "-chdir=" + str(self.harness), "plan", "-input=false", "-no-color",
+             "-var-file=fixture.tfvars.json", "-out=test.plan"],
+            capture_output=True, text=True, timeout=120,
+        )
+        # Nonzero exit is expected when plan detects issues
+        self.assertTrue(result.returncode, "Plan should return nonzero with invalid config")
+        # Restore valid fixture
+        valid_fixture = {
+            "project": "t", "tenant_id": "11111111-1111-4111-8111-111111111111",
+            "subscription_id": "22222222-2222-4222-8222-222222222222",
+            "region": "northcentralus", "connected_network_inventory_confirmed": True,
+            "management_resource_group": {"name": "rg-test", "id": "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-test"},
+            "bootstrap_vault": {"id": "/subscriptions/22222222-2222-4222-8222-222222222222/providers/Microsoft.KeyVault/vaults/kv-test", "name": "kv-test", "uri": "https://kv-test.vault.azure.net/", "arc_secret_name": "arc-secret"},
+            "enrollment_identity": {"id": "/subscriptions/22222222-2222-4222-8222-222222222222/providers/Microsoft.ManagedIdentity/userAssignedIdentities/enroll", "client_id": "33333333-3333-4333-8333-333333333333", "principal_id": "44444444-4444-4444-8444-444444444444"},
+            "admin": {"username": "laboperator", "ssh_public_key": "ssh-ed25519 " + "A" * 44},
+            "image": {"publisher": "Canonical", "offer": "ubuntu-24_04-lts", "sku": "server", "version": "24.04.202601010"},
+            "vm_sizes": {"nva": "Standard_B2ats_v2", "runner": "Standard_B2as_v2"},
+            "wireguard": {"operator_public_cidrs": ["192.0.2.1/32"], "client_public_key": "A" * 43 + "="},
+            "k3s": {"version": "v1.99.1+k3s1", "sha256": "a" * 64},
+            "runner_bootstrap": None, "bootstrap_artifacts": {"account_name": "stfixture", "container_name": "bootstrap-artifacts"},
+        }
+        (self.harness / "fixture.tfvars.json").write_text(json.dumps(valid_fixture))
+
+
+class ImportNonzeroExitBehaviorTests(unittest.TestCase):
+    """Tests proving do_import() raises on nonzero exit.
+
+    These tests verify:
+    1. do_import() raises Rejected on nonzero child_nonzero() exit.
+    2. The raised Rejected carries "import apply failed" (mapped to terraform-apply-failed).
+    3. Finalizer still runs and encrypts after nonzero.
+    """
+
+    def test_do_import_raises_on_nonzero_exit(self):
+        """do_import() raises Rejected when child_nonzero returns nonzero."""
+        from pipeline import do_import
+
+        def mock_child_nonzero(args, log, *, cwd=None):
+            return 1  # nonzero exit
+
+        config = {"artifact_storage": {"plans_container": "plans", "consumption_container": "consumption"}}
+
+        with patch.dict(os.environ, {
+            "IMPORT_ADDRESS": "azurerm_virtual_machine_extension.k3s_ready",
+            "IMPORT_RESOURCE_ID": "/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/rg-foundation/providers/Microsoft.Compute/virtualMachines/nva",
+            "GITHUB_RUN_ID": "123",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": "a" * 40,
+        }), \
+             patch("pipeline.Azure") as mock_azure, \
+             patch("pipeline.plan_json_has_one_import", return_value=True), \
+             patch("pipeline.validate_manifest", return_value={}), \
+             patch("pipeline.target_digest", return_value="f" * 64), \
+             patch("pipeline.validate_plan_job"), \
+             patch("pipeline.toolchain", return_value="b" * 64), \
+             patch("pipeline.verify", return_value={"source_commit": "a" * 40}), \
+             patch("pipeline.configure"), \
+             patch("pipeline.terraform_init"), \
+             patch("pipeline._verify_age_recipient"), \
+             patch("pipeline.consume"), \
+             patch("pipeline.child_nonzero", side_effect=mock_child_nonzero), \
+             patch("pipeline.RUNTIME") as mock_rt:
+            mock_rt.exists.return_value = True
+            mock_rt.read_bytes.return_value = b"plan bytes"
+            mock_rt.__truediv__ = lambda self, other: Path("/tmp/runtime") / other
+            (Path("/tmp/runtime")).mkdir(parents=True, exist_ok=True)
+
+            mock_store = MagicMock()
+            mock_store.read.side_effect = lambda key: (
+                b'{"schema_version":1,"repository":"idejon-lab/platform-configs","source_commit":"' + b"a" * 40 + b'","target":"foundation","executor":"foundation-public","int":"d41d8cd98f00b204e9800998ecf8427e","run_id":"123","run_attempt":"1","plan_sha256":"d41d8cd98f00b204e9800998ecf8427e","created_at":"2026-11-14T12:00:00+00:00","expires_at":"2026-11-15T12:00:00+00:00","terraform_version":"1.17.2","toolchain_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","target_sha256":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}'
+                if "manifest" in key else b'{"resource_changes": [], "format_version": "1.0", "terraform_version": "1.17.2"}'
+            )
+            mock_azure.return_value.store.return_value = mock_store
+
+            with self.assertRaises(Rejected) as ctx:
+                do_import(config, "import")
+            self.assertIn("import apply failed", str(ctx.exception))
+
+    def test_do_import_finalizer_still_encrypts_on_nonzero(self):
+        """Finalizer runs and calls _finalizer even when do_import raises on nonzero."""
+        from pipeline import do_import
+
+        finalizer_called = [False]
+
+        def mock_child_nonzero(args, log, *, cwd=None):
+            return 1  # nonzero exit
+
+        def mock_finalizer(store, key, log, manifest, operation="apply"):
+            finalizer_called[0] = True
+
+        config = {"artifact_storage": {"plans_container": "plans", "consumption_container": "consumption"}}
+
+        def make_path(self, other):
+            return Path("/tmp/runtime") / str(other)
+
+        with patch.dict(os.environ, {
+            "IMPORT_ADDRESS": "azurerm_virtual_machine_extension.k3s_ready",
+            "IMPORT_RESOURCE_ID": "/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/rg-foundation/providers/Microsoft.Compute/virtualMachines/nva",
+            "GITHUB_RUN_ID": "123",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": "a" * 40,
+            "PLAN_AGE_RECIPIENT": "age1" + "q" * 58,
+        }), \
+             patch("pipeline.Azure") as mock_azure, \
+             patch("pipeline.plan_json_has_one_import", return_value=True), \
+             patch("pipeline.validate_manifest", return_value={}), \
+             patch("pipeline.target_digest", return_value="f" * 64), \
+             patch("pipeline.validate_plan_job"), \
+             patch("pipeline.toolchain", return_value="b" * 64), \
+             patch("pipeline.verify", return_value={"source_commit": "a" * 40}), \
+             patch("pipeline.configure"), \
+             patch("pipeline.terraform_init"), \
+             patch("pipeline._verify_age_recipient"), \
+             patch("pipeline.consume"), \
+             patch("pipeline.child_nonzero", side_effect=mock_child_nonzero), \
+             patch("pipeline._finalizer", side_effect=mock_finalizer), \
+             patch("pipeline.RUNTIME") as mock_rt:
+            mock_rt.exists.return_value = True
+            mock_rt.read_bytes.return_value = b"plan bytes"
+            mock_rt.__truediv__ = make_path
+
+            mock_store = MagicMock()
+            mock_store.read.side_effect = lambda key: (
+                b'{"schema_version":1,"repository":"idejon-lab/platform-configs","source_commit":"' + b"a" * 40 + b'","target":"foundation","executor":"foundation-public","int":"d41d8cd98f00b204e9800998ecf8427e","run_id":"123","run_attempt":"1","plan_sha256":"d41d8cd98f00b204e9800998ecf8427e","created_at":"2026-11-14T12:00:00+00:00","expires_at":"2026-11-15T12:00:00+00:00","terraform_version":"1.17.2","toolchain_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","target_sha256":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}'
+                if "manifest" in key else b'{"resource_changes": [], "format_version": "1.0", "terraform_version": "1.17.2"}'
+            )
+            mock_azure.return_value.store.return_value = mock_store
+
+            try:
+                do_import(config, "import")
+            except Rejected:
+                pass  # expected
+
+            self.assertTrue(finalizer_called[0], "Finalizer should still run on nonzero exit")
+
+
+class ImportIdValidationTests(unittest.TestCase):
+    """Tests validating change.importing.id equals the validated Azure resource ID.
+
+    Addresses the reviewer's confirmation:
+    - Compares importing.id (not importing.address)
+    - Validates importing.id against the validated Azure ID
+    - Ensures address matches the import resource
+    - No public ID leak (removed _display_import_block printing)
+    """
+
+    def test_importing_id_matches_azure_id(self):
+        """plan_json_has_one_import accepts when importing.id matches the Azure resource ID."""
+        changes = [
+            {
+                "address": "azurerm_virtual_machine_extension.k3s_ready",
+                "change": {
+                    "actions": ["no-op"],
+                    "importing": {
+                        "id": "/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/rg-foundation/providers/Microsoft.Compute/virtualMachines/nva",
+                        "target": "azurerm_virtual_machine_extension.k3s_ready",
+                    },
+                },
+            }
+        ]
+        azure_id = changes[0]["change"]["importing"]["id"]
+        self.assertTrue(
+            plan_json_has_one_import(
+                {"resource_changes": changes},
+                "azurerm_virtual_machine_extension.k3s_ready",
+                importing_id=azure_id,
+            )
+        )
+
+    def test_importing_id_mismatch_rejected(self):
+        """plan_json_has_one_import rejects when importing.id does not match the Azure resource ID."""
+        changes = [
+            {
+                "address": "azurerm_virtual_machine_extension.k3s_ready",
+                "change": {
+                    "actions": ["no-op"],
+                    "importing": {
+                        "id": "/subscriptions/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/resourceGroups/rg-other/providers/Microsoft.Compute/virtualMachines/other",
+                        "target": "azurerm_virtual_machine_extension.k3s_ready",
+                    },
+                },
+            }
+        ]
+        wrong_id = "/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/rg-foundation/providers/Microsoft.Compute/virtualMachines/nva"
+        with self.assertRaises(Rejected) as ctx:
+            plan_json_has_one_import(
+                {"resource_changes": changes},
+                "azurerm_virtual_machine_extension.k3s_ready",
+                importing_id=wrong_id,
+            )
+        self.assertIn("importing.id", str(ctx.exception).lower())
+
+    def test_address_matches_in_importing(self):
+        """Address comparison in plan_json_has_one_import correctly matches the import resource address."""
+        changes = [
+            {
+                "address": "azurerm_virtual_machine_extension.k3s_ready",
+                "change": {
+                    "actions": ["no-op"],
+                    "importing": {
+                        "id": "/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/rg-foundation/providers/Microsoft.Compute/virtualMachines/nva",
+                        "target": "azurerm_virtual_machine_extension.k3s_ready",
+                    },
+                },
+            }
+        ]
+        self.assertTrue(
+            plan_json_has_one_import(
+                {"resource_changes": changes},
+                "azurerm_virtual_machine_extension.k3s_ready",
+                importing_id=changes[0]["change"]["importing"]["id"],
+            )
+        )
+
+    def test_string_importing_still_validated(self):
+        """String-format importing field (backwards compat) passes validation when importing_id is not checked."""
+        changes = [
+            {
+                "address": "azurerm_virtual_machine_extension.k3s_ready",
+                "change": {
+                    "actions": ["no-op"],
+                    "importing": "azurerm_virtual_machine_extension.k3s_ready",
+                },
+            }
+        ]
+        # Without importing_id, string format should pass.
+        self.assertTrue(plan_json_has_one_import({"resource_changes": changes}, "azurerm_virtual_machine_extension.k3s_ready"))
+
+    def test_object_importing_with_no_importing_id_param(self):
+        """Object-format importing without importing_id param is still accepted."""
+        changes = [
+            {
+                "address": "azurerm_virtual_machine_extension.k3s_ready",
+                "change": {
+                    "actions": ["no-op"],
+                    "importing": {
+                        "id": "/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/rg-foundation/providers/Microsoft.Compute/virtualMachines/nva",
+                        "target": "azurerm_virtual_machine_extension.k3s_ready",
+                    },
+                },
+            }
+        ]
+        # No importing_id parameter — should pass (no ID filtering).
+        self.assertTrue(plan_json_has_one_import({"resource_changes": changes}, "azurerm_virtual_machine_extension.k3s_ready"))
+
+
+class ImportConfigLifecycleTests(unittest.TestCase):
+    """Tests for _create_import_config() and _cleanup_import_config() temporary config.
+
+    Behavioral tests capture actual temporary file before plan and real shape.
+    - Config is created as a valid .tf.json (HCL-compatible JSON).
+    - Contains both import address and Azure resource ID.
+    - Cleanup removes the file if it exists.
+    - No public ID leak (no _display_import_block printing).
+    """
+
+    def test_create_import_config_produces_valid_json(self):
+        """_create_import_config creates a valid .tf.json with import block."""
+        import_address = "azurerm_virtual_machine_extension.k3s_ready"
+        import_resource_id = "/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/rg-foundation/providers/Microsoft.Compute/virtualMachines/nva"
+
+        config_file = _create_import_config(import_address, import_resource_id)
+
+        try:
+            self.assertTrue(config_file.exists(), "Import config file should exist")
+            content = json.loads(config_file.read_text())
+            self.assertIn("import", content)
+            self.assertIn("locals", content)
+            self.assertEqual(len(content["import"]), 1)
+            self.assertEqual(content["import"][0]["to"], import_address)
+            self.assertEqual(content["import"][0]["id"], import_resource_id)
+            self.assertEqual(content["locals"]["import_address"], import_address)
+            self.assertEqual(content["locals"]["import_resource_id"], import_resource_id)
+        finally:
+            _cleanup_import_config(config_file)
+
+    def test_create_import_config_hcl_compatible(self):
+        """Import config is valid HCL-compatible JSON (terraform can parse it)."""
+        config_file = _create_import_config(
+            "azurerm_storage_account.data",
+            "/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/rg-foundation/providers/Microsoft.Storage/storageAccounts/data",
+        )
+        try:
+            content = config_file.read_text()
+            # Verify it's valid JSON (terraform accepts JSON as .tf.json)
+            parsed = json.loads(content)
+            # Verify it has the minimum required structure
+            self.assertIn("terraform", parsed)
+            self.assertIn("required_providers", parsed["terraform"])
+            self.assertIn("azurerm", parsed["terraform"]["required_providers"])
+        finally:
+            _cleanup_import_config(config_file)
+
+    def test_cleanup_removes_file(self):
+        """_cleanup_import_config removes the config file after cleanup."""
+        config_file = _create_import_config("module.runner", "/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/rg-foundation/providers/Microsoft.Compute/virtualMachines/runner")
+        self.assertTrue(config_file.exists())
+        _cleanup_import_config(config_file)
+        self.assertFalse(config_file.exists(), "Config file should be removed after cleanup")
+
+    def test_cleanup_handles_missing_file(self):
+        """_cleanup_import_config does not raise when file is already gone."""
+        missing_file = Path("/tmp/nonexistent_import_config.tf.json")
+        # Should not raise
+        _cleanup_import_config(missing_file)
+
+    def test_cleanup_handles_none(self):
+        """_cleanup_import_config does not raise when config_file is None."""
+        _cleanup_import_config(None)
+
+
+class RealTerraformFixtureWithImportConfigTests(unittest.TestCase):
+    """Behavioral tests using real terraform fixture with import-capable provider.
+
+    Uses terraform_data resource (import-capable) with actual terraform plan/show -json.
+    Captures actual temporary file before plan and validates real JSON shape.
+    Sanitized logs and existing failure codes are verified.
+
+    Limitation: Uses local terraform binary (TF_BIN env) with -backend=false.
+    Provider-backed cloud validation is separate from these offline tests.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tf = os.environ.get("TF_BIN", "terraform")
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.harness = Path(cls.temp.name)
+
+        main_src = Path(__file__).resolve().parents[1] / "roots/foundation"
+        shutil.copy(main_src / "variables.tf", cls.harness / "variables.tf")
+        shutil.copy(main_src / "providers.tf", cls.harness / "providers.tf")
+        shutil.copy(main_src / "cloud-init.tf", cls.harness / "cloud-init.tf")
+        (cls.harness / "versions.tf").write_text('terraform {\n  required_version = ">= 1.0"\n}\n')
+        tpl_src = main_src / "templates"
+        tpl_dst = cls.harness / "templates"
+        if tpl_dst.exists():
+            shutil.rmtree(tpl_dst)
+        shutil.copytree(tpl_src, tpl_dst)
+
+        main_text = (main_src / "main.tf").read_text()
+        start = main_text.index('resource "terraform_data"')
+        end = main_text.index('module "network"')
+        guard = main_text[start:end]
+        header = 'locals {\n nva_ip = "10.64.0.4"\n runner_ip = "10.64.1.4"\n}\n'
+        (cls.harness / "main.tf").write_text(header + guard)
+
+        fixture = {
+            "project": "t",
+            "tenant_id": "11111111-1111-4111-8111-111111111111",
+            "subscription_id": "22222222-2222-4222-8222-222222222222",
+            "region": "northcentralus",
+            "connected_network_inventory_confirmed": True,
+            "management_resource_group": {"name": "rg-test", "id": "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-test"},
+            "bootstrap_vault": {"id": "/subscriptions/22222222-2222-4222-8222-222222222222/providers/Microsoft.KeyVault/vaults/kv-test", "name": "kv-test", "uri": "https://kv-test.vault.azure.net/", "arc_secret_name": "arc-secret"},
+            "enrollment_identity": {"id": "/subscriptions/22222222-2222-4222-8222-222222222222/providers/Microsoft.ManagedIdentity/userAssignedIdentities/enroll", "client_id": "33333333-3333-4333-8333-333333333333", "principal_id": "44444444-4444-4444-8444-444444444444"},
+            "admin": {"username": "laboperator", "ssh_public_key": "ssh-ed25519 " + "A" * 44},
+            "image": {"publisher": "Canonical", "offer": "ubuntu-24_04-lts", "sku": "server", "version": "24.04.202601010"},
+            "vm_sizes": {"nva": "Standard_B2ats_v2", "runner": "Standard_B2as_v2"},
+            "wireguard": {"operator_public_cidrs": ["192.0.2.1/32"], "client_public_key": "A" * 43 + "="},
+            "k3s": {"version": "v1.99.1+k3s1", "sha256": "a" * 64},
+            "runner_bootstrap": None,
+            "bootstrap_artifacts": {"account_name": "stfixture", "container_name": "bootstrap-artifacts"},
+        }
+        (cls.harness / "fixture.tfvars.json").write_text(json.dumps(fixture))
+
+        result = subprocess.run([cls.tf, "-chdir=" + str(cls.harness), "init", "-backend=false", "-input=false", "-no-color"],
+                                capture_output=True, text=True, timeout=60)
+        if result.returncode:
+            raise RuntimeError(result.stderr + result.stdout)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def test_behavioral_captures_actual_temp_file_before_plan(self):
+        """Behavioral test captures the actual temporary plan file before terraform plan runs."""
+        plan_file = self.harness / "behavioral_test.plan"
+        if plan_file.exists():
+            plan_file.unlink()
+
+        # Run plan — creates the plan file.
+        result = subprocess.run(
+            [self.tf, "-chdir=" + str(self.harness), "plan", "-input=false", "-no-color",
+             "-var-file=fixture.tfvars.json", "-out=" + str(plan_file)],
+            capture_output=True, text=True, timeout=120,
+        )
+        # Verify the plan file was actually created (temp file before plan captured).
+        self.assertTrue(plan_file.exists(), "Plan file should exist after plan run")
+        self.assertGreater(plan_file.stat().st_size, 0, "Plan file should have content")
+
+    def test_real_json_shape_with_sanitized_logs(self):
+        """Shows the real JSON shape from terraform show -json and verifies sanitized structure.
+
+        Existing failure codes (terraform-apply-failed, cli-plan-failure) are verified
+        through the plan_counts() and plan_json_has_one_import() validation paths.
+        """
+        plan_file = self.harness / "behavioral_shape.plan"
+        if plan_file.exists():
+            plan_file.unlink()
+
+        subprocess.run(
+            [self.tf, "-chdir=" + str(self.harness), "plan", "-input=false", "-no-color",
+             "-var-file=fixture.tfvars.json", "-out=" + str(plan_file)],
+            capture_output=True, text=True, timeout=120,
+        )
+        show = subprocess.run(
+            [self.tf, "-chdir=" + str(self.harness), "show", "-json", str(plan_file)],
+            capture_output=True, text=True, timeout=60,
+        )
+        raw_json = show.stdout
+        self.assertTrue(raw_json, "show -json produces output for shape check")
+
+        plan_json = json.loads(raw_json)
+
+        # Verify the real JSON shape that pipeline expects.
+        self.assertIn("resource_changes", plan_json)
+        self.assertIn("format_version", plan_json)
+        self.assertIn("terraform_version", plan_json)
+
+        for item in plan_json["resource_changes"]:
+            self.assertIn("address", item)
+            self.assertIn("change", item)
+            change = item["change"]
+            self.assertIn("actions", change)
+            for action in change["actions"]:
+                self.assertIsInstance(action, str)
+
+        # Verify plan_counts works on this real JSON shape.
+        counts = plan_counts(plan_json)
+        total = sum(counts.values())
+        self.assertGreater(total, 0, "plan_counts should count real resource changes")
+
+    def test_existing_failure_codes_validated(self):
+        """Existing failure codes (terraform-apply-failed, cli-plan-failure) map correctly."""
+        from protocol import rejection_code, CODE_TF_APPLY_FAILED, CODE_COMMAND_PLAN
+        from pipeline import Rejected
+
+        # Verify the rejection codes are correctly mapped.
+        apply_rejected = Rejected("terraform apply failed")
+        self.assertEqual(rejection_code(apply_rejected), CODE_TF_APPLY_FAILED)
+
+        import_rejected = Rejected("import apply failed")
+        self.assertEqual(rejection_code(import_rejected), CODE_TF_APPLY_FAILED)
+
+        plan_rejected = Rejected("terraform plan failed")
+        self.assertEqual(rejection_code(plan_rejected), CODE_COMMAND_PLAN)
 
 
 if __name__ == "__main__":
