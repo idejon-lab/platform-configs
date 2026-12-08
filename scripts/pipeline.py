@@ -74,6 +74,30 @@ def output(status, summary=None):
     if summary is not None:
         print(json.dumps(summary, sort_keys=True))
 
+def plan_counts(plan_json):
+    """Count resource change actions from plan JSON.
+
+    Recognised actions: create, update, delete, replace, read, no-op, import.
+    Import actions count toward the plan summary (previously treated as unknown).
+    """
+    counts = {"create": 0, "update": 0, "delete": 0, "replace": 0, "read": 0, "no-op": 0, "import": 0}
+    for item in plan_json.get("resource_changes", []):
+        actions = item.get("change", {}).get("actions")
+        if actions in (["delete", "create"], ["create", "delete"]):
+            counts["replace"] += 1
+        elif isinstance(actions, list):
+            key = actions[0] if len(actions) == 1 else None
+            if key is not None and key in counts:
+                counts[key] += 1
+            elif key == "import":
+                counts["import"] += 1
+            elif key is not None:
+                raise Rejected("unknown Terraform action")
+            elif len(actions) == 0:
+                counts["no-op"] += 1
+    return counts
+
+
 def child(args, log, *, cwd=ROOT):
     result = subprocess.run(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
     with log.open("ab") as f:
@@ -141,8 +165,13 @@ def plan_json_has_one_import(plan_json, address):
 
     Checks that:
     - Exactly one resource change has the matching address.
-    - That resource has an "import" action.
+    - That resource has an "import" action OR "no-op" with importing set to address.
     - No other resource has any non-no-op change.
+
+    Terraform represents pure import in two ways:
+      1. actions = ["import"]            (standard import action)
+      2. actions = ["no-op"], importing = address (retained import)
+    Both are accepted for import-only plans.
 
     Args:
         plan_json: Parsed plan JSON dict (from terraform show -json).
@@ -161,15 +190,19 @@ def plan_json_has_one_import(plan_json, address):
     matching_count = 0
     for item in changes:
         item_address = item.get("address", "")
-        actions = item.get("change", {}).get("actions", [])
+        change_obj = item.get("change", {})
+        actions = change_obj.get("actions", [])
+        importing = change_obj.get("importing", "")
         is_import = actions == ["import"]
+        is_pure_import = actions == ["no-op"] and importing == address
+        is_importing = is_import or is_pure_import
         is_match = item_address == address
 
-        if is_import and is_match:
+        if is_importing and is_match:
             matching_count += 1
-        elif is_import and not is_match:
+        elif is_importing and not is_match:
             raise Rejected("import for unexpected address in plan")
-        elif not is_import and is_match:
+        elif not is_importing and is_match:
             raise Rejected("imported resource has additional mutation")
         elif not is_match and actions not in ([], ["no-op"]):
             raise Rejected("out-of-scope mutation in plan")
@@ -289,10 +322,11 @@ def do_import(config, intent):
 
     if exit_code:
         # Nonzero — but transcript was retained via child_nonzero write
-        output("applied", {"import_status": "completed-with-nonzero-exit",
-                           "exit_code": exit_code,
-                           "import_address": addr,
-                           "import_resource_id": rid})
+        # Use status=imported (not applied) for import operations.
+        output("imported", {"import_status": "completed-with-nonzero-exit",
+                            "exit_code": exit_code,
+                            "import_address": addr,
+                            "import_resource_id": rid})
     else:
         output("imported", {"import_address": addr, "import_resource_id": rid})
 
@@ -775,6 +809,33 @@ def _finalizer(store, key, log, manifest, operation="apply"):
             pass
 
 
+def _display_import_block(parsed):
+    """Display the generated import block from the plan JSON.
+
+    Shows the import action for any resources marked as importing
+    (actions=["import"] or actions=["no-op"] with importing field set).
+    This is visible in the plan stage output for import operations.
+    """
+    for item in parsed.get("resource_changes", []):
+        change_obj = item.get("change", {})
+        actions = change_obj.get("actions", [])
+        importing = change_obj.get("importing", "")
+        if actions == ["import"]:
+            print(json.dumps({
+                "import_block": item.get("address", ""),
+                "action": "import",
+                "type": item.get("type", ""),
+                "resource_id": importing or "",
+            }))
+        elif actions == ["no-op"] and importing:
+            print(json.dumps({
+                "import_block": item.get("address", ""),
+                "action": "import-retained",
+                "type": item.get("type", ""),
+                "resource_id": importing,
+            }))
+
+
 def plan(config, intent):
     log = RUNTIME / "terraform.log"
     azure = Azure(config, "foundation_plan")
@@ -788,6 +849,10 @@ def plan(config, intent):
         child(["terraform", "-chdir=roots/foundation", "plan", "-input=false", "-no-color", "-lock-timeout=60s", "-var-file=" + str(RUNTIME / "foundation.tfvars.json"), "-out=" + str(planfile)], log)
         raw_json = child(["terraform", "-chdir=roots/foundation", "show", "-json", str(planfile)], RUNTIME / "show.log")
         parsed = json.loads(raw_json)
+
+        # Display the generated import block before returning (import action visibility).
+        _display_import_block(parsed)
+
         counts = plan_counts(parsed)
         now = datetime.now(timezone.utc)
         manifest = {"schema_version": 1, "repository": "idejon-lab/platform-configs", "source_commit": os.environ["GITHUB_SHA"], "target": "foundation", "executor": "foundation-public", "int": digest(intent.encode()), "run_id": os.environ["GITHUB_RUN_ID"], "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"], "plan_sha256": digest(planfile.read_bytes()), "created_at": now.isoformat(), "expires_at": (now + FOUNDATION_TTL).isoformat(), "terraform_version": TF, "toolchain_sha256": toolchain(), "target_sha256": target_digest(config)}
