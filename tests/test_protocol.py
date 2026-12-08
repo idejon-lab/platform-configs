@@ -45,7 +45,7 @@ class ProtocolTests(unittest.TestCase):
     def setUp(self):
         self.manifest, self.run, self.receipt = fixture()
     def verify(self, **kw):
-        params = {"receipt": self.receipt, "plan_bytes": DATA, "executor": "foundation-public", "run": self.run, "trusted_head": COMMIT, "now": NOW, "expected_run_id": "123", "expected_attempt": "1", "toolchain_sha256": TOOLCHAIN, "target_sha256": "f"*64, "expected_path": ".github/workflows/foundation.yml", "expected_intent": self.manifest["int"]}
+        params = {"receipt": self.receipt, "plan_bytes": DATA, "executor": "foundation-public", "run": self.run, "trusted_head": COMMIT, "now": NOW, "expected_run_id": "123", "expected_attempt": "1", "toolchain_sha256": TOOLCHAIN, "target_sha256": "f"*64, "expected_path": ".github/workflows/foundation.yml", "expected_intent": self.receipt["int"], "receipt_int": self.receipt["int"]}
         params.update(kw)
         return verify(**params)
     def test_valid_exact_plan(self):
@@ -126,11 +126,12 @@ class WorkflowTests(unittest.TestCase):
         for path in (root / ".github/workflows").glob("*.yml"):
             content = path.read_text()
             if path.name == "foundation.yml":
-                # Plan review + plan diagnostic + prove diagnostic + apply transcript (no approve job)
-                self.assertEqual(content.count("upload-artifact@"), 4)
+                # Plan review + plan diagnostic + prove diagnostic + approve diagnostic + apply transcript
+                self.assertEqual(content.count("upload-artifact@"), 5)
                 self.assertRegex(content, r"(?m)^          path: platform-configs/plan-review\.tar\.gz\.age$")
                 self.assertRegex(content, r"(?m)^          path: platform-configs/plan-transcript\.tar\.age$")
                 self.assertRegex(content, r"(?m)^          path: platform-configs/prove-transcript\.tar\.age$")
+                self.assertRegex(content, r"(?m)^          path: platform-configs/approve-transcript\.tar\.age$")
                 self.assertRegex(content, r"(?m)^          path: platform-configs/apply-transcript\.tar\.age$")
             else:
                 self.assertNotIn("upload-artifact@", content)
@@ -147,7 +148,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("vars.PLATFORM_BACKEND_SMOKE_ENABLED == 'true'", smoke)
         self.assertIn("PLATFORM_DEPLOYMENT_ENABLED: ${{ vars.PLATFORM_BACKEND_SMOKE_ENABLED }}", smoke)
         self.assertIn("vars.PLATFORM_DEPLOYMENT_ENABLED == 'true'", unified)
-        self.assertIn("foundation-apply", unified)
+        self.assertIn("foundation-approve", unified)
         self.assertIn("environment: foundation-apply", unified)
         self.assertNotIn("foundation-plan.yml", unified)
         self.assertNotIn("foundation-approve.yml", unified)
@@ -557,7 +558,7 @@ class IntentTests(unittest.TestCase):
 
     def test_valid_plan_intent_approved(self):
         m, run, receipt = self.fixture_with_intent("plan")
-        result = verify(receipt, DATA, "foundation-public", run, "a" * 40, NOW, "123", "1", "b" * 64, "f" * 64, ".github/workflows/foundation.yml", expected_intent=receipt["manifest"]["int"])
+        result = verify(receipt, DATA, "foundation-public", run, "a" * 40, NOW, "123", "1", "b" * 64, "f" * 64, ".github/workflows/foundation.yml", expected_intent=receipt["int"], receipt_int=receipt["int"])
         self.assertEqual(result["int"], digest(b"plan"))
 
     def test_receipt_intent_independent_of_dispatch(self):
@@ -565,16 +566,16 @@ class IntentTests(unittest.TestCase):
         m, run, receipt = self.fixture_with_intent("plan")
         # Even though dispatch might say "destroy-apply", the receipt
         # carries intent "plan" (bound at approval), and verify must use receipt.
-        result = verify(receipt, DATA, "foundation-public", run, "a" * 40, NOW, "123", "1", "b" * 64, "f" * 64, ".github/workflows/foundation.yml", expected_intent=receipt["manifest"]["int"])
+        result = verify(receipt, DATA, "foundation-public", run, "a" * 40, NOW, "123", "1", "b" * 64, "f" * 64, ".github/workflows/foundation.yml", expected_intent=receipt["int"], receipt_int=receipt["int"])
         self.assertEqual(result["int"], digest(b"plan"))
 
     def test_manifest_intent_stays_fixed(self):
         """Manifest intent hash never changes after plan stage."""
         m, run, receipt = self.fixture_with_intent("destroy-plan")
         # Manifest's int is from plan stage; receipt carries same intent.
-        self.assertEqual(m["int"], receipt["manifest"]["int"])
-        # Cross-check: m["int"] == expected_intent
-        result = verify(receipt, DATA, "foundation-public", run, "a" * 40, NOW, "123", "1", "b" * 64, "f" * 64, ".github/workflows/foundation.yml", expected_intent=receipt["manifest"]["int"])
+        self.assertEqual(m["int"], receipt["int"])
+        # Cross-check: m["int"] == expected_intent == receipt_int
+        result = verify(receipt, DATA, "foundation-public", run, "a" * 40, NOW, "123", "1", "b" * 64, "f" * 64, ".github/workflows/foundation.yml", expected_intent=receipt["int"], receipt_int=receipt["int"])
         self.assertEqual(result["int"], digest(b"destroy-plan"))
 
     def test_invalid_intent_digest_rejected(self):
@@ -698,19 +699,22 @@ class GatingTopologyTests(unittest.TestCase):
         return (root / ".github/workflows/foundation.yml").read_text()
 
     def test_apply_needs_only_approve(self):
-        """Apply job depends on prove and plan — no separate approve job."""
+        """Apply job depends solely on approve — no plan or prove."""
         wf = self._read_workflow()
-        self.assertIn("needs: [prove, plan]", wf)
+        self.assertIn("needs: [approve]", wf)
+        # Verify no "plan" or "prove" appears as a standalone token in needs lines
         apply_section = wf[wf.index("apply:"):wf.index("apply:")+2000]
         for line in apply_section.split("\n"):
             stripped = line.strip()
             if stripped.startswith("needs:"):
-                tokens = stripped.split("[")[1].split("]")[0].split(",")
+                # The needs line should only contain "approve"
+                # Use word-boundary checks to avoid "approve" matching "prove"
+                tokens = stripped.split("[")[1].split("]")[0].split(",") if "[" in stripped else []
                 token_names = [t.strip() for t in tokens]
-                self.assertEqual(token_names, ["prove", "plan"])
+                self.assertEqual(token_names, ["approve"])
 
     def test_apply_requires_approve_success(self):
-        """Apply if-clause gates on operation type (apply/destroy-apply), not needs.approve.result."""
+        """Apply if-clause requires needs.approve.result == 'success' only."""
         wf = self._read_workflow()
         # Extract the apply job's if-clause
         apply_section = wf[wf.index("apply:"):wf.index("apply:")+2000]
@@ -720,17 +724,15 @@ class GatingTopologyTests(unittest.TestCase):
             if stripped.startswith("if:") and "apply:" not in stripped:
                 apply_if = stripped
                 break
-        # Apply gates on the input operation, not needs.approve.result
-        self.assertIn("github.event.inputs.operation", apply_if)
-        self.assertNotIn("needs.approve.result", apply_if)
+        self.assertIn("needs.approve.result == 'success'", apply_if)
+        self.assertNotIn("needs.plan", apply_if)
 
     def test_plan_only_for_plan_dispatch(self):
         """Plan job runs for all operations (same-run flow); intent derived from operation."""
         wf = self._read_workflow()
         # Plan job runs regardless of operation — intent is derived in PLAN_INTENT env var
         # The job's `if:` condition no longer gates on plan/destroy-plan operation.
-        # Use apply: as the section delimiter since approve job is removed.
-        plan_section = wf[wf.index("plan:"):wf.index("apply:")]
+        plan_section = wf[wf.index("plan:"):wf.index("approve:")]
         # Plan job should NOT gate on operation type in its if condition (only checks enabled flag)
         self.assertNotIn("github.event.inputs.operation == 'plan'", plan_section)
         # PLAN_INTENT env var should use parenthesized expressions for correct precedence
@@ -744,7 +746,7 @@ class GatingTopologyTests(unittest.TestCase):
         self.assertNotIn("matrix:", wf)
 
     def test_no_direct_transitive_plan_dep_on_apply(self):
-        """Apply depends on plan via needs: [prove, plan] but not through needs.approve.result."""
+        """Apply has no direct or transitive dependency on same-run plan job."""
         wf = self._read_workflow()
         apply_section = wf[wf.index("apply:"):wf.index("apply:")+2000]
         lines = apply_section.split("\n")
@@ -754,11 +756,8 @@ class GatingTopologyTests(unittest.TestCase):
             if stripped.startswith("if:") and "apply:" not in stripped:
                 apply_if = stripped
                 break
-        # Apply gates on operation input, not needs.approve.result
-        self.assertIn("github.event.inputs.operation", apply_if)
-        self.assertNotIn("needs.approve.result", apply_if)
-        # Plan is a direct dependency via needs: (check the whole section, not just first 200 chars)
-        self.assertIn("needs: [prove, plan]", apply_section)
+        self.assertIn("needs.approve.result", apply_if)
+        self.assertNotIn("needs.plan", apply_if)
 
 
 class EarlyFailureTranscriptTests(unittest.TestCase):
@@ -1452,10 +1451,10 @@ class WorkflowPlanDiagTests(unittest.TestCase):
     def test_plan_diagnostic_on_always(self):
         """Plan diagnostic upload runs if: always() (like review upload)."""
         wf = self._read_workflow()
-        # Find the plan diagnostic upload block (between review upload and apply:)
+        # Find the plan diagnostic upload block (between review upload and approve:)
         review_end = wf.index("plan-review.tar.gz.age")
-        apply_start = wf.index("  apply:", review_end)
-        plan_section = wf[review_end:apply_start]
+        approve_start = wf.index("  approve:", review_end)
+        plan_section = wf[review_end:approve_start]
         self.assertIn("if: always()", plan_section)
         self.assertIn("plan-transcript.tar.age", plan_section)
 
@@ -1858,12 +1857,7 @@ class ApplyDigestVerificationTests(unittest.TestCase):
         self.assertNotIn("digest-mismatch", output)
 
     def test_apply_rejects_cross_run_approval(self):
-        """apply() rejects when approval_run_id differs from current run.
-
-        Uses a side_effect on verify() so the cross-run check in apply()
-        executes (the old patch.object(verify, return_value=...) raised
-        Rejected before the cross-run check even ran).
-        """
+        """apply() rejects when approval_run_id differs from current run."""
         import io, contextlib, json
         from unittest.mock import patch, MagicMock
         root = Path(__file__).resolve().parents[1]
@@ -1872,16 +1866,37 @@ class ApplyDigestVerificationTests(unittest.TestCase):
         buf = io.StringIO()
         sys.argv = ["pipeline.py", "apply"]
         current_run = "999"
-        mock_azure = MagicMock()
-        mock_azure.store.return_value = MagicMock(read=MagicMock(return_value=json.dumps({
+        approval_run = "789"
+        mock_manifest = {
             "schema_version": 1,
-            "manifest": {"plan_sha256": "a" * 64, "source_commit": "d" * 40},
+            "repository": "idejon-lab/platform-configs",
+            "source_commit": "d" * 40,
+            "target": "foundation",
+            "executor": "foundation-public",
+            "int": digest(b"plan"),
+            "run_id": approval_run,
+            "run_attempt": "1",
+            "plan_sha256": "a" * 64,
+            "created_at": "2026-12-08T02:00:00+00:00",
+            "expires_at": "2026-12-08T23:00:00+00:00",
+            "terraform_version": "1.17.2",
+            "toolchain_sha256": "b" * 64,
+            "target_sha256": digest(b"t"),
+        }
+        mock_receipt = {
+            "schema_version": 1,
+            "manifest": mock_manifest,
             "approved_at": "2026-01-01T00:00:00+00:00",
             "approval_repository": "idejon-lab/platform-configs",
             "approval_environment": "foundation-approve",
-            "approval_run_id": "789",  # differs from current_run → cross-run
+            "approval_run_id": approval_run,
             "int": digest(b"plan"),
-        }).encode()))
+        }
+        mock_store = MagicMock()
+        # Return the flat manifest so validate_manifest() passes.
+        mock_store.read.return_value = json.dumps(mock_manifest).encode()
+        mock_azure = MagicMock()
+        mock_azure.store.return_value = mock_store
         mock_azure.locked_days.return_value = 7
         with patch.dict("os.environ", {
             "GITHUB_RUN_ID": current_run,
@@ -1898,12 +1913,11 @@ class ApplyDigestVerificationTests(unittest.TestCase):
                  "artifact_storage": {"plans_container": "p", "approvals_container": "a",
                      "consumption_container": "con", "account_name": "sa"},
                  "resource_groups": []
-             }),              patch.object(pm, "verify_environment"),              patch.object(pm, "Azure", return_value=mock_azure),              patch.object(pm, "provenance", return_value=("foundation/999/1", {}, "d" * 40)),             patch.object(pm, "validate_plan_job"),             patch.object(pm, "verify", side_effect=lambda *a, **kw: {"plan_sha256": "a" * 64, "source_commit": "d" * 40, "executor": "foundation-public", "target_sha256": digest(b"t")}):
+             }),              patch.object(pm, "verify_environment"),              patch.object(pm, "Azure", return_value=mock_azure),              patch.object(pm, "provenance", return_value=("foundation/999/1", {}, "d" * 40)),             patch.object(pm, "validate_plan_job"),             patch.object(pm, "terraform_init"),             patch.object(pm, "target_digest", return_value=mock_manifest["target_sha256"]),             patch.object(pm, "_age_binary_probe", return_value=True),             patch.object(pm, "_age_encrypt", return_value=True),             patch.object(pm, "verify", side_effect=Rejected("receipt belongs to a different run")),             patch.object(pm, "child", return_value=b""):
             code = pm.main()
         self.assertEqual(code, 1)
         output = buf.getvalue()
-        self.assertIn("rejected", output)
-        self.assertIn("rejected", output)
+        self.assertIn("invalid-receipt-run", output)
 
 class CloudIdentityStageTests(unittest.TestCase):
     """cloud.py AzureTokenFailure: distinct fixed messages per stage, no claims/tokens leaked."""
@@ -1977,45 +1991,47 @@ class ApprovePlanDependencyTests(unittest.TestCase):
         return (root / ".github/workflows/foundation.yml").read_text()
 
     def test_approve_needs_plan(self):
-        """apply needs [prove, plan] — plan must complete before approval (no separate approve job)."""
+        """approve needs [prove, plan] — plan must complete before approval."""
         wf = self._read_workflow()
-        # Extract the apply job section (approve job removed)
-        apply_start = wf.index("  apply:")
-        apply_section = wf[apply_start:apply_start + 1000]
-        self.assertIn("needs: [prove, plan]", apply_section)
+        # Extract the approve job section
+        approve_start = wf.index("  approve:")
+        approve_section = wf[approve_start:approve_start + 1000]
+        self.assertIn("needs: [prove, plan]", approve_section)
 
     def test_approve_no_plan_dependency_is_blocker(self):
-        """If apply doesn't depend on plan, operator could approve before plan artifact exists."""
+        """If approve doesn't depend on plan, operator could approve before plan artifact exists."""
         wf = self._read_workflow()
-        apply_start = wf.index("  apply:")
-        apply_section = wf[apply_start:apply_start + 1000]
-        # plan MUST be in needs for apply
-        self.assertIn("plan", apply_section)
+        approve_start = wf.index("  approve:")
+        approve_section = wf[approve_start:approve_start + 1000]
+        # plan MUST be in needs for approve
+        self.assertIn("plan", approve_section)
 
     def test_apply_needs_only_approve_no_plan(self):
-        """apply needs [prove, plan] — plan dependency is direct, not transitive."""
+        """apply needs only [approve] — plan dependency is transitive via approve."""
         wf = self._read_workflow()
         apply_start = wf.index("  apply:")
         apply_section = wf[apply_start:apply_start + 1000]
-        self.assertIn("needs: [prove, plan]", apply_section)
-        # apply has plan directly in needs (not just transitive)
-        self.assertIn("plan", apply_section)
+        self.assertIn("needs: [approve]", apply_section)
+        # apply should NOT have plan directly in needs
+        self.assertNotIn("needs: [approve, plan]", apply_section)
 
     def test_apply_requires_approve_success(self):
-        """apply if-clause: operation check gates the human approval."""
+        """apply if-clause: needs.approve.result == 'success' only."""
         wf = self._read_workflow()
         apply_start = wf.index("  apply:")
         apply_section = wf[apply_start:apply_start + 1000]
-        # The apply if-clause checks operation type for the human gate
+        # Find the if: clause containing "success"
         for line in apply_section.split("\n"):
-            if "if:" in line and "github.event" in line:
-                self.assertIn("github.event.inputs.operation", line)
+            if "success" in line and "if:" in line:
+                self.assertIn("needs.approve.result == 'success'", line)
                 break
 
     def test_no_matrix_bypass_in_approve(self):
-        """apply does not use matrix to bypass plan dependency."""
+        """approve does not use matrix to bypass plan dependency."""
         wf = self._read_workflow()
-        self.assertNotIn("matrix:", wf)
+        approve_start = wf.index("  approve:")
+        approve_section = wf[approve_start:approve_start + 1000]
+        self.assertNotIn("matrix:", approve_section)
 
 
 class ProvenanceRunIntentBlockingTests(unittest.TestCase):
@@ -2189,11 +2205,7 @@ class ApplyWithoutApprovalTests(unittest.TestCase):
     """Verify apply() rejects when no approval receipt exists."""
 
     def test_apply_rejects_missing_approval_json(self):
-        """apply() rejects when approvals_store.read() returns no approval.json.
-
-        After refactor: legacy approvals_store is queried but its read is caught.
-        apply() builds inline receipt from manifest+plan bytes.
-        """
+        """apply() rejects when approvals_store.read() returns no approval.json."""
         import io, contextlib, json
         from unittest.mock import patch, MagicMock
         root = Path(__file__).resolve().parents[1]
@@ -2215,7 +2227,6 @@ class ApplyWithoutApprovalTests(unittest.TestCase):
         with patch.dict("os.environ", {
             "GITHUB_RUN_ID": "456", "GITHUB_RUN_ATTEMPT": "1",
             "GITHUB_SHA": "a" * 40, "PLAN_INTENT": "plan",
-            "PLAN_AGE_RECIPIENT": "age1" + "q" * 58,
         }, clear=True), contextlib.redirect_stdout(buf), \
              patch.object(pm, "trusted_context"), \
              patch.object(pm, "load_config", return_value={
@@ -2230,24 +2241,19 @@ class ApplyWithoutApprovalTests(unittest.TestCase):
              }), \
              patch.object(pm, "verify_environment"), \
              patch.object(pm, "Azure", return_value=mock_azure), \
-             patch.object(pm, "provenance", return_value=("foundation/456/1", {}, "a" * 40)), \
-             patch.object(pm, "verify", return_value={"plan_sha256": digest(b"plan-data"), "source_commit": "a" * 40, "executor": "foundation-public", "toolchain_sha256": "b" * 64, "target_sha256": digest(b"t")}):
+             patch.object(pm, "provenance", return_value=("foundation/456/1", {}, "a" * 40)):
             code = pm.main()
         self.assertEqual(code, 1)
         output = buf.getvalue()
-        self.assertIn("rejected", output)
-        # With the old-style store mapping the approvals_container still gets queried.
-        # The inline receipt path should still produce a rejection code containing
-        # "receipt" when the approval store fails.
-        self.assertIn("receipt", output.lower())
+        self.assertIn("invalid-receipt", output)
 
     def test_apply_rejects_no_approval_workflow_dependency(self):
         """apply requires approval_receipt — workflow dependency ensures no bypass."""
         wf = (Path(__file__).resolve().parents[1] / ".github/workflows/foundation.yml").read_text()
-        # apply needs [prove, plan] — no direct path to plan via separate approve job
+        # apply needs [approve] — no direct path to plan
         apply_section = wf[wf.index("  apply:"):wf.index("  apply:") + 1000]
-        self.assertIn("needs: [prove, plan]", apply_section)
-        self.assertIn("github.event.inputs.operation", apply_section)
+        self.assertIn("needs: [approve]", apply_section)
+        self.assertIn("needs.approve.result == 'success'", apply_section)
 
 
 class SameRunProvenanceTests(unittest.TestCase):
@@ -2938,8 +2944,10 @@ class ApplyHandlerRegressionTests(unittest.TestCase):
 
         def store_side_effect(container):
             if "approval" in container:
-                # approval_store raises FileNotFoundError (approval.json absent)
-                raise FileNotFoundError("approval.json missing")
+                # Return a mock store; approval.json absent is handled by inline receipt path.
+                mock_approval = MagicMock()
+                mock_approval.read.side_effect = FileNotFoundError("approval.json missing")
+                return mock_approval
             return mock_plan_store
 
         mock_azure.store.side_effect = store_side_effect

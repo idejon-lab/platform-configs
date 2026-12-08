@@ -19,12 +19,6 @@ from cloud import Azure, AzureTokenFailure, RemoteHTTPFailure, github, load_conf
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / ".runtime"
 TF = "1.17.2"
-
-# Tracks whether _upload_operation_transcript has already produced the
-# apply-diagnostic warning during the current run. Prevents the
-# _finalizer path and the main() exception-handler path from printing
-# duplicate warnings when the recipient key is absent.
-_apply_diagnostic_uploaded = False
 NUMBER = re.compile(r"[1-9][0-9]{0,19}\Z")
 
 # Strict fixed allowlist: maps CLI operation names to intent values used in
@@ -36,6 +30,13 @@ DESTROY_PLAN_MAPPING = {
     "plan":          "plan",
     "apply":         "plan",
 }
+
+
+# Tracks whether _upload_operation_transcript has already produced the
+# apply-diagnostic warning during the current run. Prevents the
+# _finalizer path and the main() exception-handler path from printing
+# duplicate warnings when the recipient key is absent.
+_apply_diagnostic_uploaded = False
 
 
 def output(status, summary=None):
@@ -614,6 +615,7 @@ def approval(config, expected_path, intent):
         except Exception:
             _warn_unavailable("approve-diagnostic")
 
+
 def _age_binary_probe():
     """Verify the age binary works on harmless bytes (not just regex).
 
@@ -662,10 +664,9 @@ def apply(config, intent):
     azure = Azure(config, "foundation_apply")
     a = config["artifact_storage"]
     now = datetime.now(timezone.utc)
-
-    # Read plan bytes and manifest from plans container.
-    # Catches both FileNotFoundError (local) and RemoteHTTPFailure(404)
-    # (Azure BlobStore.read when approval.json / plan is missing).
+    approvals_store = azure.store(a["approvals_container"])
+    plans_store = azure.store(a["plans_container"])
+    manifest = None
     try:
         plans_store = azure.store(a["plans_container"])
     except FileNotFoundError:
@@ -701,8 +702,15 @@ def apply(config, intent):
         "int": manifest["int"],
     }
 
-    # Verify plan bytes, toolchain, TTL, etc.
-    manifest = verify(receipt, data, "foundation-public", run, head, now, key.split("/")[1], key.split("/")[2], toolchain(), target_digest(config), expected_path=".github/workflows/foundation.yml", expected_intent=digest(intent.encode()), receipt_int=receipt["int"])
+    # Independently derive expected intent from the strict mapping and verify
+    # that BOTH receipt and manifest share that same intent — cross-mode reuse
+    # is rejected. The intent is already derived from DESTROY_PLAN_MAPPING in
+    # main(); hash it once and verify it matches the receipt and manifest
+    # independently.
+    # Validate the sibling *plan* job succeeded before applying (same-run / replay defence).
+    receipt_manifest = receipt.get("manifest", {})
+    validate_plan_job(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"], receipt_manifest.get("source_commit", ""))
+    manifest = verify(receipt, data, "foundation-public", run, head, datetime.now(timezone.utc), key.split("/")[1], key.split("/")[2], toolchain(), target_digest(config), expected_path=".github/workflows/foundation.yml", expected_intent=digest(intent.encode()), receipt_int=receipt["int"])
     if receipt["approval_run_id"] != os.environ["GITHUB_RUN_ID"]:
         raise Rejected("approval and apply run mismatch")
     if manifest["source_commit"] != os.environ["GITHUB_SHA"]:

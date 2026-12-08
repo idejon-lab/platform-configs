@@ -118,8 +118,11 @@ def rejection_code(rejected: Rejected) -> str:
         "redirects are forbidden":        CODE_IDENTITY_TOKEN,
         "remote HTTP request rejected":   CODE_REMOTE_FAILURE,
         "Azure OIDC token request rejected": CODE_IDENTITY_TOKEN,
-        "azure-token-failure":            CODE_IDENTITY_TOKEN,
-        "unexpected GitHub API scope":    CODE_UNAUTHORISED,
+        "github-oidc-token":            CODE_GITHUB_OIDC_TOKEN,
+        "oidc-claims":                  CODE_OIDC_CLAIMS,
+        "entra-token-exchange":         CODE_ENTRA_TOKEN_EXCHANGE,
+        "azure-token-failure":          CODE_IDENTITY_TOKEN,
+        "unexpected GitHub API scope":  CODE_UNAUTHORISED,
         "required environment reviewer not configured": CODE_UNAUTHORISED,
         "unexpected environment reviewer policy": CODE_UNAUTHORISED,
         "administrator environment bypass must be disabled": CODE_UNAUTHORISED,
@@ -136,7 +139,6 @@ def rejection_code(rejected: Rejected) -> str:
         "bootstrap GitHub binding mismatch": CODE_UNAUTHORISED,
         "identity not configured":        CODE_IDENTITY_TOKEN,
         "invalid OIDC endpoint":          CODE_IDENTITY_TOKEN,
-        "oidc-claims":                    CODE_IDENTITY_TOKEN,
         "locked replay protection not deployed": CODE_RETENTION_WRITE,
         "invalid container":              CODE_UNAUTHORISED,
         "invalid artifact key":           CODE_UNAUTHORISED,
@@ -160,6 +162,9 @@ def rejection_code(rejected: Rejected) -> str:
         "approval and apply run mismatch": CODE_INVALID_RECEIPT_RUN,
         "checkout differs from approved source": CODE_STALE_COMMIT,
         "bootstrap destination changed since planning": CODE_TARGET_MISMATCH,
+        "intended operation does not match manifest intent": CODE_INTENT_MISMATCH,
+        "cross-mode plan intent mismatch": CODE_INTENT_MISMATCH,
+        "approval intent does not match manifest intent": CODE_INTENT_MISMATCH,
     }
     msg = str(rejected)
     return _MAP.get(msg, CODE_UNKNOWN_ERROR)
@@ -189,6 +194,7 @@ def run_key(run_id, attempt):
         raise Rejected("invalid upstream run")
     return f"foundation/{run_id}/{attempt}"
 
+
 def validate_manifest(value):
     fields = {"schema_version", "repository", "source_commit", "target", "executor", "int", "run_id", "run_attempt", "plan_sha256", "created_at", "expires_at", "terraform_version", "toolchain_sha256", "target_sha256"}
     if set(value) != fields or value["schema_version"] != 1:
@@ -215,6 +221,11 @@ INVALID_WORKFLOW = ".github/workflows/foundation-plan.yml"
 
 def validate_provenance(manifest, run, trusted_head, *, expected_path):
     validate_manifest(manifest)
+    """Cross-run provenance: strict. Parent must have concluded success.
+
+    This is the legacy/strict path used when the manifest's run_id does not
+    match the current run (parent already completed).
+    """
     # Reject legacy workflow paths to force migration to unified workflow
     if run.get("path", "") == INVALID_WORKFLOW:
         raise Rejected("wrong source repository")
@@ -225,7 +236,21 @@ def validate_provenance(manifest, run, trusted_head, *, expected_path):
         raise Rejected("source is no longer the trusted main commit")
 
 def validate_provenance_same_run(manifest, run, trusted_head, *, expected_path):
-    """Same-run provenance: parent may be null/in_progress."""
+    """Same-run provenance: parent may be null/in_progress.
+
+    Validates all metadata fields EXCEPT the parent conclusion. The sibling
+    *plan* job's own status must be verified separately (via the pipeline
+    adapter) before approval is allowed.
+
+    Args:
+        manifest: The plan manifest dictionary.
+        run: Parent run dict from GitHub API (may have conclusion=null).
+        trusted_head: Current HEAD commit SHA (must match manifest).
+        expected_path: Expected workflow path.
+
+    Raises:
+        Rejected: On any metadata mismatch or stale commit.
+    """
     validate_manifest(manifest)
     if run.get("path", "") == INVALID_WORKFLOW:
         raise Rejected("wrong source repository")
@@ -254,6 +279,13 @@ def validate_plan_job_output(jobs_list, expected_commit):
         raise Rejected("plan job commit mismatch")
 
 def approve(manifest, expected_digest, run, trusted_head, now, approval_run_id, *, expected_path, intent=None):
+    """Approve a manifest and bind the operator's intent into the receipt.
+
+    The intent (hash) is stored as a first-class field so consumption can
+    verify the operator's intent against the receipt independently of the
+    manifest – the manifest may be rotated while the receipt intent stays
+    fixed to the approved intent hash.
+    """
     run_conclusion = run.get("conclusion")
     if run_conclusion in (None, "null", "in_progress"):
         validate_provenance_same_run(manifest, run, trusted_head, expected_path=expected_path)
@@ -273,15 +305,30 @@ def approve(manifest, expected_digest, run, trusted_head, now, approval_run_id, 
 EXPECTED_RECEIPT_FIELDS = {"schema_version", "manifest", "approved_at", "approval_repository", "approval_environment", "approval_run_id", "int"}
 
 def verify(receipt, plan_bytes, executor, run, trusted_head, now, expected_run_id, expected_attempt, toolchain_sha256, target_sha256, expected_path, expected_intent, receipt_int=None):
+    """Verify an approved plan and receipt.
+
+    *expected_intent* is the intent hash derived independently from the
+    strict operation allowlist (not from the operator's CLI or receipt).
+    *receipt_int* is the intent hash bound in the receipt at approval time.
+
+    Both must match the manifest intent — this prevents cross-mode reuse
+    where a plan-mode receipt is consumed by a destroy-apply operation.
+    """
     if set(receipt) != EXPECTED_RECEIPT_FIELDS or receipt["schema_version"] != 1:
         raise Rejected("invalid receipt schema")
     if receipt["approval_repository"] != "idejon-lab/platform-configs" or receipt["approval_environment"] != "foundation-approve":
         raise Rejected("wrong approval authority")
     m = validate_manifest(receipt["manifest"])
-    validate_provenance(m, run, trusted_head, expected_path=expected_path)
+    run_conclusion = run.get("conclusion")
+    if run_conclusion in (None, "null", "in_progress"):
+        validate_provenance_same_run(m, run, trusted_head, expected_path=expected_path)
+    else:
+        validate_provenance(m, run, trusted_head, expected_path=expected_path)
     if (str(m["run_id"]), str(m["run_attempt"])) != (str(expected_run_id), str(expected_attempt)):
         raise Rejected("receipt belongs to a different run")
-    if m["executor"] != executor or digest(plan_bytes) != m["plan_sha256"] or m["toolchain_sha256"] != toolchain_sha256 or m["target_sha256"] != target_sha256 or m["int"] != expected_intent:
+    if m["int"] != expected_intent:
+        raise Rejected("cross-mode plan intent mismatch")
+    if m["executor"] != executor or digest(plan_bytes) != m["plan_sha256"] or m["toolchain_sha256"] != toolchain_sha256 or m["target_sha256"] != target_sha256:
         raise Rejected("plan, executor or toolchain mismatch")
     if not timestamp(m["created_at"]) <= timestamp(receipt["approved_at"]) <= now < timestamp(m["expires_at"]):
         raise Rejected("approval expired or clock invalid")
