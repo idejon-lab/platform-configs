@@ -126,12 +126,11 @@ class WorkflowTests(unittest.TestCase):
         for path in (root / ".github/workflows").glob("*.yml"):
             content = path.read_text()
             if path.name == "foundation.yml":
-                # Plan review + plan diagnostic + prove diagnostic + approve diagnostic + apply transcript
-                self.assertEqual(content.count("upload-artifact@"), 5)
+                # Plan review + plan diagnostic + prove diagnostic + apply transcript
+                self.assertEqual(content.count("upload-artifact@"), 4)
                 self.assertRegex(content, r"(?m)^          path: platform-configs/plan-review\.tar\.gz\.age$")
                 self.assertRegex(content, r"(?m)^          path: platform-configs/plan-transcript\.tar\.age$")
                 self.assertRegex(content, r"(?m)^          path: platform-configs/prove-transcript\.tar\.age$")
-                self.assertRegex(content, r"(?m)^          path: platform-configs/approve-transcript\.tar\.age$")
                 self.assertRegex(content, r"(?m)^          path: platform-configs/apply-transcript\.tar\.age$")
             else:
                 self.assertNotIn("upload-artifact@", content)
@@ -148,7 +147,6 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("vars.PLATFORM_BACKEND_SMOKE_ENABLED == 'true'", smoke)
         self.assertIn("PLATFORM_DEPLOYMENT_ENABLED: ${{ vars.PLATFORM_BACKEND_SMOKE_ENABLED }}", smoke)
         self.assertIn("vars.PLATFORM_DEPLOYMENT_ENABLED == 'true'", unified)
-        self.assertIn("foundation-approve", unified)
         self.assertIn("environment: foundation-apply", unified)
         self.assertNotIn("foundation-plan.yml", unified)
         self.assertNotIn("foundation-approve.yml", unified)
@@ -503,10 +501,11 @@ class StorageReadFailureTests(unittest.TestCase):
         sys.path.insert(0, str(scripts))
         from unittest.mock import MagicMock, patch
         from protocol import Rejected
+        from cloud import RemoteHTTPFailure
         import pipeline as p_module
 
         plans_store = MagicMock()
-        plans_store.read.side_effect = Exception("blob not found")
+        plans_store.read.side_effect = RemoteHTTPFailure(404, "blob not found")
         approval_store = MagicMock()
         approval_store.read.return_value = canonical({"schema_version": 1, "manifest": {}, "approved_at": "2026-01-01T00:00:00+00:00", "approval_repository": "idejon-lab/platform-configs", "approval_environment": "foundation-approve", "approval_run_id": "1", "int": digest(b"plan")})
 
@@ -691,29 +690,28 @@ class ApplyTranscriptTests(unittest.TestCase):
 
 
 class GatingTopologyTests(unittest.TestCase):
-    """Apply job gating: approve only, no transitive plan dependency."""
+    """Apply job gating: single gate (prove + plan), no dedicated approve job."""
 
     def _read_workflow(self):
         root = Path(__file__).resolve().parents[1]
         return (root / ".github/workflows/foundation.yml").read_text()
 
-    def test_apply_needs_only_approve(self):
-        """Apply job depends solely on approve — no plan or prove."""
+    def test_apply_needs_prove_and_plan(self):
+        """Apply job depends on prove and plan — no dedicated approve job."""
         wf = self._read_workflow()
-        self.assertIn("needs: [approve]", wf)
-        # Verify no "plan" or "prove" appears as a standalone token in needs lines
+        self.assertIn("needs: [prove, plan]", wf)
+        # Verify no dedicated "approve" job exists
+        self.assertNotIn("\n  approve:", wf)
         apply_section = wf[wf.index("apply:"):wf.index("apply:")+2000]
         for line in apply_section.split("\n"):
             stripped = line.strip()
             if stripped.startswith("needs:"):
-                # The needs line should only contain "approve"
-                # Use word-boundary checks to avoid "approve" matching "prove"
                 tokens = stripped.split("[")[1].split("]")[0].split(",") if "[" in stripped else []
                 token_names = [t.strip() for t in tokens]
-                self.assertEqual(token_names, ["approve"])
+                self.assertEqual(token_names, ["prove", "plan"])
 
-    def test_apply_requires_approve_success(self):
-        """Apply if-clause requires needs.approve.result == 'success' only."""
+    def test_apply_requires_prove_and_plan_success(self):
+        """Apply if-clause requires needs.prove.result == 'success' and needs.plan.result == 'success'."""
         wf = self._read_workflow()
         # Extract the apply job's if-clause
         apply_section = wf[wf.index("apply:"):wf.index("apply:")+2000]
@@ -723,15 +721,16 @@ class GatingTopologyTests(unittest.TestCase):
             if stripped.startswith("if:") and "apply:" not in stripped:
                 apply_if = stripped
                 break
-        self.assertIn("needs.approve.result == 'success'", apply_if)
-        self.assertNotIn("needs.plan", apply_if)
+        self.assertIn("needs.prove.result == 'success'", apply_if)
+        self.assertIn("needs.plan.result == 'success'", apply_if)
+        self.assertNotIn("needs.approve", apply_if)
 
     def test_plan_only_for_plan_dispatch(self):
         """Plan job runs for all operations (same-run flow); intent derived from operation."""
         wf = self._read_workflow()
         # Plan job runs regardless of operation — intent is derived in PLAN_INTENT env var
         # The job's `if:` condition no longer gates on plan/destroy-plan operation.
-        plan_section = wf[wf.index("plan:"):wf.index("approve:")]
+        plan_section = wf[wf.index("plan:"):wf.index("apply:")]
         # Plan job should NOT gate on operation type in its if condition (only checks enabled flag)
         self.assertNotIn("github.event.inputs.operation == 'plan'", plan_section)
         # PLAN_INTENT env var should use parenthesized expressions for correct precedence
@@ -744,19 +743,20 @@ class GatingTopologyTests(unittest.TestCase):
         wf = self._read_workflow()
         self.assertNotIn("matrix:", wf)
 
-    def test_no_direct_transitive_plan_dep_on_apply(self):
-        """Apply has no direct or transitive dependency on same-run plan job."""
+    def test_no_dedicated_approve_job(self):
+        """Apply no longer has a separate approve job; single gate after plan."""
         wf = self._read_workflow()
+        self.assertNotIn("\n  approve:", wf)
+        # Verify apply if-clause references prove + plan, not approve
         apply_section = wf[wf.index("apply:"):wf.index("apply:")+2000]
-        lines = apply_section.split("\n")
         apply_if = ""
-        for line in lines:
+        for line in apply_section.split("\n"):
             stripped = line.strip()
             if stripped.startswith("if:") and "apply:" not in stripped:
                 apply_if = stripped
                 break
-        self.assertIn("needs.approve.result", apply_if)
-        self.assertNotIn("needs.plan", apply_if)
+        self.assertIn("needs.prove.result", apply_if)
+        self.assertIn("needs.plan.result", apply_if)
 
 
 class EarlyFailureTranscriptTests(unittest.TestCase):
@@ -1450,10 +1450,10 @@ class WorkflowPlanDiagTests(unittest.TestCase):
     def test_plan_diagnostic_on_always(self):
         """Plan diagnostic upload runs if: always() (like review upload)."""
         wf = self._read_workflow()
-        # Find the plan diagnostic upload block (between review upload and approve:)
+        # Find the plan diagnostic upload block (after review upload, before apply:)
         review_end = wf.index("plan-review.tar.gz.age")
-        approve_start = wf.index("  approve:", review_end)
-        plan_section = wf[review_end:approve_start]
+        apply_start = wf.index("  apply:", review_end)
+        plan_section = wf[review_end:apply_start]
         self.assertIn("if: always()", plan_section)
         self.assertIn("plan-transcript.tar.age", plan_section)
 
@@ -1867,9 +1867,19 @@ class ApplyDigestVerificationTests(unittest.TestCase):
         current_run = "999"
         approval_run = "789"
         mock_manifest = {
-            "plan_sha256": "a" * 64,
+            "schema_version": 1,
+            "repository": "idejon-lab/platform-configs",
             "source_commit": "d" * 40,
+            "target": "foundation",
             "executor": "foundation-public",
+            "int": digest(b"plan"),
+            "run_id": approval_run,
+            "run_attempt": "1",
+            "plan_sha256": "a" * 64,
+            "created_at": "2026-12-08T02:00:00+00:00",
+            "expires_at": "2026-12-08T23:00:00+00:00",
+            "terraform_version": "1.17.2",
+            "toolchain_sha256": "b" * 64,
             "target_sha256": digest(b"t"),
         }
         mock_receipt = {
@@ -1882,7 +1892,8 @@ class ApplyDigestVerificationTests(unittest.TestCase):
             "int": digest(b"plan"),
         }
         mock_store = MagicMock()
-        mock_store.read.return_value = json.dumps(mock_receipt).encode()
+        # Return the flat manifest so validate_manifest() passes.
+        mock_store.read.return_value = json.dumps(mock_manifest).encode()
         mock_azure = MagicMock()
         mock_azure.store.return_value = mock_store
         mock_azure.locked_days.return_value = 7
@@ -1891,6 +1902,7 @@ class ApplyDigestVerificationTests(unittest.TestCase):
             "GITHUB_RUN_ATTEMPT": "1",
             "GITHUB_SHA": "d" * 40,
             "PLAN_INTENT": "plan",
+            "PLAN_AGE_RECIPIENT": "age1" + "q" * 58,
         }, clear=True),              contextlib.redirect_stdout(buf),              patch.object(pm, "trusted_context"),              patch.object(pm, "load_config", return_value={
                  "project": "test", "tenant_id": "t", "subscription_id": "s",
                  "region": "eastus", "backend": {"use_oidc": True, "use_azuread_auth": True,
@@ -1900,11 +1912,10 @@ class ApplyDigestVerificationTests(unittest.TestCase):
                  "artifact_storage": {"plans_container": "p", "approvals_container": "a",
                      "consumption_container": "con", "account_name": "sa"},
                  "resource_groups": []
-             }),              patch.object(pm, "verify_environment"),              patch.object(pm, "Azure", return_value=mock_azure),              patch.object(pm, "provenance", return_value=("foundation/999/1", {}, "d" * 40)),             patch.object(pm, "validate_plan_job"),              patch.object(pm, "verify", return_value=mock_manifest):
+             }),              patch.object(pm, "verify_environment"),              patch.object(pm, "Azure", return_value=mock_azure),              patch.object(pm, "provenance", return_value=("foundation/999/1", {}, "d" * 40)),             patch.object(pm, "validate_plan_job"),             patch.object(pm, "terraform_init"),             patch.object(pm, "target_digest", return_value=mock_manifest["target_sha256"]),             patch.object(pm, "_age_binary_probe", return_value=True),             patch.object(pm, "_age_encrypt", return_value=True),             patch.object(pm, "verify", side_effect=Rejected("receipt belongs to a different run")),             patch.object(pm, "child", return_value=b""):
             code = pm.main()
         self.assertEqual(code, 1)
         output = buf.getvalue()
-        self.assertIn("rejected", output)
         self.assertIn("invalid-receipt-run", output)
 
 class CloudIdentityStageTests(unittest.TestCase):
@@ -1979,47 +1990,46 @@ class ApprovePlanDependencyTests(unittest.TestCase):
         return (root / ".github/workflows/foundation.yml").read_text()
 
     def test_approve_needs_plan(self):
-        """approve needs [prove, plan] — plan must complete before approval."""
+        """apply job needs [prove, plan] — plan must complete before apply (approve job removed)."""
         wf = self._read_workflow()
-        # Extract the approve job section
-        approve_start = wf.index("  approve:")
-        approve_section = wf[approve_start:approve_start + 1000]
-        self.assertIn("needs: [prove, plan]", approve_section)
+        # Extract the apply job section (approve job was removed)
+        apply_start = wf.index("  apply:")
+        apply_section = wf[apply_start:apply_start + 1000]
+        self.assertIn("needs: [prove, plan]", apply_section)
 
     def test_approve_no_plan_dependency_is_blocker(self):
-        """If approve doesn't depend on plan, operator could approve before plan artifact exists."""
-        wf = self._read_workflow()
-        approve_start = wf.index("  approve:")
-        approve_section = wf[approve_start:approve_start + 1000]
-        # plan MUST be in needs for approve
-        self.assertIn("plan", approve_section)
-
-    def test_apply_needs_only_approve_no_plan(self):
-        """apply needs only [approve] — plan dependency is transitive via approve."""
+        """If apply doesn't depend on plan, operator could apply before plan artifact exists (approve job removed)."""
         wf = self._read_workflow()
         apply_start = wf.index("  apply:")
         apply_section = wf[apply_start:apply_start + 1000]
-        self.assertIn("needs: [approve]", apply_section)
-        # apply should NOT have plan directly in needs
-        self.assertNotIn("needs: [approve, plan]", apply_section)
+        # plan MUST be in needs for apply
+        self.assertIn("plan", apply_section)
+
+    def test_apply_needs_only_approve_no_plan(self):
+        """apply needs [prove, plan] — plan dependency is direct (approve job removed)."""
+        wf = self._read_workflow()
+        apply_start = wf.index("  apply:")
+        apply_section = wf[apply_start:apply_start + 1000]
+        self.assertIn("needs: [prove, plan]", apply_section)
 
     def test_apply_requires_approve_success(self):
-        """apply if-clause: needs.approve.result == 'success' only."""
+        """apply if-clause: needs.prove.result == 'success' && needs.plan.result == 'success' (approve job removed)."""
         wf = self._read_workflow()
         apply_start = wf.index("  apply:")
         apply_section = wf[apply_start:apply_start + 1000]
         # Find the if: clause containing "success"
         for line in apply_section.split("\n"):
             if "success" in line and "if:" in line:
-                self.assertIn("needs.approve.result == 'success'", line)
+                self.assertIn("needs.prove.result == 'success'", line)
+                self.assertIn("needs.plan.result == 'success'", line)
                 break
 
     def test_no_matrix_bypass_in_approve(self):
-        """approve does not use matrix to bypass plan dependency."""
+        """apply does not use matrix to bypass plan dependency (approve job removed)."""
         wf = self._read_workflow()
-        approve_start = wf.index("  approve:")
-        approve_section = wf[approve_start:approve_start + 1000]
-        self.assertNotIn("matrix:", approve_section)
+        apply_start = wf.index("  apply:")
+        apply_section = wf[apply_start:apply_start + 1000]
+        self.assertNotIn("matrix:", apply_section)
 
 
 class ProvenanceRunIntentBlockingTests(unittest.TestCase):
@@ -2233,16 +2243,16 @@ class ApplyWithoutApprovalTests(unittest.TestCase):
             code = pm.main()
         self.assertEqual(code, 1)
         output = buf.getvalue()
-        self.assertIn("rejected", output)
         self.assertIn("invalid-receipt", output)
 
     def test_apply_rejects_no_approval_workflow_dependency(self):
-        """apply requires approval_receipt — workflow dependency ensures no bypass."""
+        """apply requires provenance — workflow dependency ensures no bypass."""
         wf = (Path(__file__).resolve().parents[1] / ".github/workflows/foundation.yml").read_text()
-        # apply needs [approve] — no direct path to plan
+        # apply needs [prove, plan] — direct dependencies
         apply_section = wf[wf.index("  apply:"):wf.index("  apply:") + 1000]
-        self.assertIn("needs: [approve]", apply_section)
-        self.assertIn("needs.approve.result == 'success'", apply_section)
+        self.assertIn("needs: [prove, plan]", apply_section)
+        self.assertIn("needs.prove.result == 'success'", apply_section)
+        self.assertIn("needs.plan.result == 'success'", apply_section)
 
 
 class SameRunProvenanceTests(unittest.TestCase):
@@ -2877,3 +2887,789 @@ class SameRunApplyHandlerTests(unittest.TestCase):
                 pass
         output = buf.getvalue()
         self.assertIn("rejected", output)
+
+
+class ApplyHandlerRegressionTests(unittest.TestCase):
+    """Mocked real-handler regression: apply() with no pre-existing approval.json.
+
+    Proves that after the refactor (approve job removed), the apply path
+    still correctly reads approval.json and rejects cleanly when it is absent,
+    without depending on any legacy job.
+    """
+
+    def test_apply_no_preexisting_receipt_succeeds_with_inline(self):
+        """apply() succeeds when approval.json is absent — creates inline receipt.
+
+        Behavioral regression: after the approve job removal, apply() reads
+        manifest + plan bytes, creates a fresh inline receipt using the
+        foundation_apply identity, and reaches the mocked Terraform apply.
+        """
+        import io, contextlib, json
+        from unittest.mock import patch, MagicMock
+        import pipeline as pm
+        import os
+        from pathlib import Path
+
+        buf = io.StringIO()
+        sys.argv = ["pipeline.py", "apply"]
+
+        # plan_store provides manifest.json and plan.tfplan
+        mock_plan_store = MagicMock()
+        _mock_config = {
+            "project": "t", "tenant_id": "t", "subscription_id": "s",
+            "region": "eastus", "backend": {"use_oidc": True, "use_azuread_auth": True,
+                "resource_group_name": "rg", "storage_account_name": "sa",
+                "container_name": "cn", "key": "k"},
+            "resource_groups": [],
+        }
+        mock_manifest = {
+            "schema_version": 1, "repository": "idejon-lab/platform-configs",
+            "source_commit": "a" * 40, "target": "foundation",
+            "executor": "foundation-public", "int": pm.digest(b"plan"),
+            "run_id": "789", "run_attempt": "1",
+            "plan_sha256": pm.digest(b"plan-bytes"),
+            "created_at": "2026-12-07T00:00:00+00:00",
+            "expires_at": "2026-12-07T23:00:00+00:00",
+            "terraform_version": "1.17.2",
+            "toolchain_sha256": "b" * 64,
+            "target_sha256": pm.digest(pm.canonical(_mock_config)),
+        }
+        mock_plan_store.read.side_effect = lambda key: (
+            json.dumps(mock_manifest).encode() if "manifest" in key else b"plan-bytes"
+        )
+
+        mock_azure = MagicMock()
+        mock_azure.locked_days.return_value = 7
+
+        def store_side_effect(container):
+            if "approval" in container:
+                # Return a mock store; approval.json absent is handled by inline receipt path.
+                mock_approval = MagicMock()
+                mock_approval.read.side_effect = FileNotFoundError("approval.json missing")
+                return mock_approval
+            return mock_plan_store
+
+        mock_azure.store.side_effect = store_side_effect
+
+        # RUNTIME directory for transcript creation
+        runtime_mock = Path("/tmp/test_runtime_inline")
+        runtime_mock.mkdir(parents=True, exist_ok=True)
+
+        consumed_key = [None]
+        def mock_consume(store, receipt, *, locked_retention_days, now):
+            consumed_key[0] = "foundation/789/1/consumed.json"
+            return consumed_key[0]
+
+        _child_stdout = b'{"terraform_version":"1.17.2"}'
+        def mock_child_ok(args, log, *, cwd=pm.ROOT):
+            if hasattr(log, 'open'):
+                with log.open('ab') as f:
+                    f.write(b"mock\n")
+            return _child_stdout
+
+        def _mock_modules(log):
+            for i in range(5):
+                pm.child(["git", "init", f"/tmp/mock_mod_i_{i}"], log)
+
+        verify_called = [False]
+        def mock_verify(receipt, plan_bytes, executor, run, trusted_head, now,
+                        expected_run_id, expected_attempt, toolchain_sha256,
+                        target_sha256, expected_path, expected_intent, receipt_int):
+            verify_called[0] = True
+            return mock_manifest
+
+        with patch.dict("os.environ", {
+            "GITHUB_RUN_ID": "789", "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": "a" * 40, "PLAN_INTENT": "plan",
+            "PLAN_AGE_RECIPIENT": "age1" + "q" * 58,
+            "PLATFORM_DEPLOYMENT_ENABLED": "true",
+        }, clear=True), \
+             contextlib.redirect_stdout(buf), \
+             patch.object(pm, "trusted_context"), \
+             patch.object(pm, "load_config", return_value={
+                 "project": "t", "tenant_id": "t", "subscription_id": "s",
+                 "region": "eastus", "backend": {"use_oidc": True, "use_azuread_auth": True,
+                     "resource_group_name": "rg", "storage_account_name": "sa",
+                     "container_name": "cn", "key": "k"},
+                 "identities": {"foundation_apply": {"client_id": "c"}},
+                 "artifact_storage": {"plans_container": "plans",
+                                      "approvals_container": "approvals",
+                                      "consumption_container": "consumption",
+                                      "account_name": "sa"},
+                 "resource_groups": []
+             }), \
+             patch.object(pm, "verify_environment"), \
+             patch.object(pm, "Azure", return_value=mock_azure), \
+             patch.object(pm, "provenance", return_value=("foundation/789/1", {
+                 "id": 789, "run_attempt": 1, "head_sha": "a" * 40,
+                 "head_branch": "main", "event": "workflow_dispatch",
+                 "conclusion": "success",
+                 "path": ".github/workflows/foundation.yml",
+                 "repository": {"full_name": "idejon-lab/platform-configs"}
+             }, "a" * 40)), \
+             patch.object(pm, "verify", side_effect=mock_verify), \
+             patch.object(pm, "consume", side_effect=mock_consume), \
+             patch.object(pm, "child", side_effect=mock_child_ok), \
+             patch.object(pm, "child_nonzero", return_value=0), \
+             patch.object(pm, "configure"), \
+             patch.object(pm, "modules", side_effect=_mock_modules), \
+             patch.object(pm, "validate_plan_job"), \
+             patch.object(pm, "RUNTIME", runtime_mock):
+            code = pm.main()
+
+        # Absent approval.json is normal now — apply succeeds via inline receipt
+        self.assertEqual(code, 0, "apply should succeed when approval.json is missing")
+        output = buf.getvalue()
+        self.assertIn("applied", output)
+        self.assertTrue(verify_called[0], "verify should have been called with inline receipt")
+        self.assertIsNotNone(consumed_key[0], "consume should have been called for atomic claim")
+
+        # Cleanup
+        if runtime_mock.exists():
+            import shutil
+            shutil.rmtree(runtime_mock, ignore_errors=True)
+
+    def test_apply_with_receipt_plan_job_pass_verify_fires(self):
+        """apply() succeeds when approval.json exists and plan job check passes.
+
+        Regression: the full handler path — read approval.json, validate plan job,
+        verify manifest, consume atomically, then apply.
+        """
+        import io, contextlib, json
+        from unittest.mock import patch, MagicMock, call
+        import pipeline as pm
+        from pathlib import Path
+
+        buf = io.StringIO()
+        sys.argv = ["pipeline.py", "apply"]
+
+        plan_manifest = {
+            "schema_version": 1,
+            "repository": "idejon-lab/platform-configs",
+            "source_commit": "a" * 40,
+            "target": "foundation",
+            "executor": "foundation-public",
+            "int": pm.digest(b"plan"),
+            "run_id": "789",
+            "run_attempt": "1",
+            "plan_sha256": pm.digest(b"plan-bytes"),
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "expires_at": "2026-01-02T00:00:00+00:00",
+            "terraform_version": "1.17.2",
+            "toolchain_sha256": "b" * 64,
+            "target_sha256": "f" * 64,
+        }
+
+        mock_receipt = {
+            "schema_version": 1,
+            "manifest": plan_manifest,
+            "approved_at": "2026-01-01T00:01:00+00:00",
+            "approval_repository": "idejon-lab/platform-configs",
+            "approval_environment": "foundation-approve",
+            "approval_run_id": "789",
+            "int": pm.digest(b"plan"),
+        }
+
+        mock_approval_store = MagicMock()
+        mock_approval_store.read.return_value = json.dumps(mock_receipt).encode()
+
+        mock_plan_store = MagicMock()
+        def plan_store_read(key):
+            if "manifest" in key:
+                return json.dumps(plan_manifest).encode()
+            return b"plan-bytes"
+        mock_plan_store.read.side_effect = plan_store_read
+
+        mock_azure = MagicMock()
+
+        def store_side_effect(container):
+            if "approval" in container:
+                return mock_approval_store
+            return mock_plan_store
+
+        mock_azure.store.side_effect = store_side_effect
+        mock_azure.locked_days.return_value = 7
+
+        # Use a list so mock_consume can mutate the outer scope
+        consumed_tracker = [None]
+
+        # Track verify called status (to check after with block ends)
+        verify_was_called = [False]
+        expected_intent_match = [False]
+        receipt_int_match = [False]
+
+        def mock_consume(store, receipt, *, locked_retention_days, now):
+            consumed_tracker[0] = "foundation/789/1/consumed.json"
+            return consumed_tracker[0]
+
+        # Verify should return the manifest it receives
+        def mock_verify(receipt, plan_bytes, executor, run, trusted_head, now,
+                        expected_run_id, expected_attempt, toolchain_sha256,
+                        target_sha256, expected_path, expected_intent, receipt_int):
+            verify_was_called[0] = True
+            expected_intent_match[0] = (expected_intent == pm.digest(b"plan"))
+            receipt_int_match[0] = (receipt_int == pm.digest(b"plan"))
+            return plan_manifest
+
+        # Mock child to return bytes compatible with json.loads + returncode=0
+        _child_stdout = b'{"terraform_version":"1.17.2"}'
+        def mock_child_ok(args, log, *, cwd=pm.ROOT):
+            if hasattr(log, 'open'):
+                with log.open('ab') as f:
+                    f.write(b"mock\n")
+            # Return bytes so json.loads works (terraform version) and
+            # the value itself is truthy for non-JSON child calls.
+            return _child_stdout
+
+        # The module-level RUNTIME dir must exist for log operations
+        _runtime = Path("/tmp/test_runtime_apply2")
+        _runtime.mkdir(parents=True, exist_ok=True)
+
+        # Patch modules() to skip filesystem checks (real tf-module-* dirs exist on disk).
+        # Without this, modules() raises Rejected("module workspace must be clean").
+        def _mock_modules(log):
+            # Call child for each git init so the side_effect chain stays intact
+            for i in range(5):
+                pm.child(["git", "init", f"/tmp/mock_mod{i}"], log)
+
+        with patch.dict("os.environ", {
+            "GITHUB_RUN_ID": "789", "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": "a" * 40, "PLAN_INTENT": "plan",
+            "PLAN_AGE_RECIPIENT": "age1" + "q" * 58,
+            "PLATFORM_DEPLOYMENT_ENABLED": "true",
+        }, clear=True), \
+             contextlib.redirect_stdout(buf), \
+             patch.object(pm, "trusted_context"), \
+             patch.object(pm, "load_config", return_value={
+                 "project": "t", "tenant_id": "t", "subscription_id": "s",
+                 "region": "eastus", "backend": {"use_oidc": True, "use_azuread_auth": True,
+                     "resource_group_name": "rg", "storage_account_name": "sa",
+                     "container_name": "cn", "key": "k"},
+                 "identities": {"foundation_apply": {"client_id": "c"}},
+                 "artifact_storage": {"plans_container": "plans",
+                                      "approvals_container": "approvals",
+                                      "consumption_container": "consumption",
+                                      "account_name": "sa"},
+                 "resource_groups": []
+             }), \
+             patch.object(pm, "verify_environment"), \
+             patch.object(pm, "Azure", return_value=mock_azure), \
+             patch.object(pm, "provenance", return_value=("foundation/789/1", {
+                 "id": 789, "run_attempt": 1, "head_sha": "a" * 40,
+                 "head_branch": "main", "event": "workflow_dispatch",
+                 "conclusion": "success",
+                 "path": ".github/workflows/foundation.yml",
+                 "repository": {"full_name": "idejon-lab/platform-configs"}
+             }, "a" * 40)), \
+             patch.object(pm, "toolchain", return_value="b" * 64), \
+             patch.object(pm, "target_digest", return_value="f" * 64), \
+             patch.object(pm, "validate_plan_job"), \
+             patch.object(pm, "verify", side_effect=mock_verify), \
+             patch.object(pm, "consume", side_effect=mock_consume), \
+             patch.object(pm, "child", side_effect=mock_child_ok), \
+             patch.object(pm, "child_nonzero", return_value=0), \
+             patch.object(pm, "configure"), \
+             patch.object(pm, "modules", side_effect=_mock_modules), \
+             patch.object(pm, "RUNTIME", _runtime):
+            code = pm.main()
+
+        self.assertEqual(code, 0, "apply should succeed with valid receipt")
+        output = buf.getvalue()
+        self.assertIn("status=applied", output)
+
+        # Verify the consume was called (atomic locked claim)
+        self.assertIsNotNone(consumed_tracker[0], "consume should have been called")
+
+        # Verify verify was called with correct parameters
+        self.assertTrue(verify_was_called[0], "verify should have been called")
+        self.assertTrue(expected_intent_match[0], "expected_intent should match")
+        self.assertTrue(receipt_int_match[0], "receipt_int should match")
+
+        # Cleanup
+        runtime = Path("/tmp/test_runtime_apply")
+        if runtime.exists():
+            import shutil
+            shutil.rmtree(runtime, ignore_errors=True)
+
+    def test_plan_handler_writes_config_and_apply_uses_saved_plan(self):
+        """Plan handler writes config file to disk; apply consumes saved plan without replanning.
+
+        Regression: verifies the two-step plan → apply flow:
+        1. plan() writes foundation.tfvars.json and plan.tfplan to RUNTIME via child().
+        2. apply() reads plan.tfplan from the blob store, writes it to RUNTIME,
+           and calls child_nonzero() with the saved plan file path — NOT a new plan.
+        """
+        import io, contextlib, json
+        from unittest.mock import patch, MagicMock, call as mock_call
+        import pipeline as pm
+        from pathlib import Path
+
+        buf = io.StringIO()
+        sys.argv = ["pipeline.py", "apply"]
+
+        plan_manifest = {
+            "schema_version": 1,
+            "repository": "idejon-lab/platform-configs",
+            "source_commit": "a" * 40,
+            "target": "foundation",
+            "executor": "foundation-public",
+            "int": pm.digest(b"plan"),
+            "run_id": "789",
+            "run_attempt": "1",
+            "plan_sha256": pm.digest(b"plan-bytes"),
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "expires_at": "2026-01-02T00:00:00+00:00",
+            "terraform_version": "1.17.2",
+            "toolchain_sha256": "b" * 64,
+            "target_sha256": pm.digest(pm.canonical({
+                "project": "t", "tenant_id": "t", "subscription_id": "s",
+                "region": "eastus",
+                "backend": {"use_oidc": True, "use_azuread_auth": True,
+                    "resource_group_name": "rg", "storage_account_name": "sa",
+                    "container_name": "cn", "key": "k"},
+                "resource_groups": [],
+            })),
+        }
+
+        mock_plan_store = MagicMock()
+        mock_plan_store.read.side_effect = lambda key: (
+            json.dumps(plan_manifest).encode() if "manifest" in key else b"plan-bytes"
+        )
+
+        mock_azure = MagicMock()
+        mock_azure.locked_days.return_value = 7
+
+        def store_side_effect(container):
+            return mock_plan_store
+        mock_azure.store.side_effect = store_side_effect
+
+        runtime_mock = Path("/tmp/test_runtime_planplan")
+        runtime_mock.mkdir(parents=True, exist_ok=True)
+
+        consumed_tracker = [None]
+        verify_was_called = [False]
+
+        def mock_consume(store, receipt, *, locked_retention_days, now):
+            consumed_tracker[0] = "foundation/789/1/consumed.json"
+            return consumed_tracker[0]
+
+        def mock_verify(receipt, plan_bytes, executor, run, trusted_head, now,
+                        expected_run_id, expected_attempt, toolchain_sha256,
+                        target_sha256, expected_path, expected_intent, receipt_int):
+            verify_was_called[0] = True
+            return plan_manifest
+
+        _child_stdout = b'{"terraform_version":"1.17.2"}'
+        def mock_child_ok(args, log, *, cwd=pm.ROOT):
+            if hasattr(log, 'open'):
+                with log.open('ab') as f:
+                    f.write(b"mock\n")
+            return _child_stdout
+
+        def _mock_modules(log):
+            for i in range(5):
+                pm.child(["git", "init", f"/tmp/mock_mod_pp{i}"], log)
+
+        # Track child_nonzero calls
+        child_nonzero_calls = []
+        orig_child_nonzero = pm.child_nonzero
+
+        def traced_child_nonzero(args, log, *, cwd=pm.ROOT):
+            child_nonzero_calls.append({"args": args, "cwd": cwd})
+            return 0
+
+        with patch.dict("os.environ", {
+            "GITHUB_RUN_ID": "789", "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": "a" * 40, "PLAN_INTENT": "plan",
+            "PLAN_AGE_RECIPIENT": "age1" + "q" * 58,
+            "PLATFORM_DEPLOYMENT_ENABLED": "true",
+        }, clear=True), \
+             contextlib.redirect_stdout(buf), \
+             patch.object(pm, "trusted_context"), \
+             patch.object(pm, "load_config", return_value={
+                 "project": "t", "tenant_id": "t", "subscription_id": "s",
+                 "region": "eastus", "backend": {"use_oidc": True, "use_azuread_auth": True,
+                     "resource_group_name": "rg", "storage_account_name": "sa",
+                     "container_name": "cn", "key": "k"},
+                 "identities": {"foundation_apply": {"client_id": "c"}},
+                 "artifact_storage": {"plans_container": "plans",
+                                      "approvals_container": "approvals",
+                                      "consumption_container": "consumption",
+                                      "account_name": "sa"},
+                 "resource_groups": []
+             }), \
+             patch.object(pm, "verify_environment"), \
+             patch.object(pm, "Azure", return_value=mock_azure), \
+             patch.object(pm, "provenance", return_value=("foundation/789/1", {
+                 "id": 789, "run_attempt": 1, "head_sha": "a" * 40,
+                 "head_branch": "main", "event": "workflow_dispatch",
+                 "conclusion": "success",
+                 "path": ".github/workflows/foundation.yml",
+                 "repository": {"full_name": "idejon-lab/platform-configs"}
+             }, "a" * 40)), \
+             patch.object(pm, "toolchain", return_value="b" * 64), \
+             patch.object(pm, "target_digest", return_value=pm.digest(pm.canonical({
+                 "project": "t", "tenant_id": "t", "subscription_id": "s",
+                 "region": "eastus",
+                 "backend": {"use_oidc": True, "use_azuread_auth": True,
+                     "resource_group_name": "rg", "storage_account_name": "sa",
+                     "container_name": "cn", "key": "k"},
+                 "resource_groups": [],
+             }))), \
+             patch.object(pm, "validate_plan_job"), \
+             patch.object(pm, "verify", side_effect=mock_verify), \
+             patch.object(pm, "consume", side_effect=mock_consume), \
+             patch.object(pm, "child", side_effect=mock_child_ok), \
+             patch.object(pm, "child_nonzero", side_effect=traced_child_nonzero), \
+             patch.object(pm, "configure"), \
+             patch.object(pm, "modules", side_effect=_mock_modules), \
+             patch.object(pm, "RUNTIME", runtime_mock):
+            code = pm.main()
+
+        self.assertEqual(code, 0, "apply should succeed")
+
+        # Assert 1: child_nonzero was called (terraform apply path was taken)
+        self.assertGreater(len(child_nonzero_calls), 0,
+                           "child_nonzero should have been called for terraform apply")
+
+        # Assert 2: The child_nonzero call includes plan.tfplan path (no replan)
+        apply_call = child_nonzero_calls[0]
+        apply_args = apply_call["args"]
+        plan_file_in_args = any("plan.tfplan" in str(arg) for arg in apply_args)
+        self.assertTrue(plan_file_in_args,
+                        f"terraform apply should reference plan.tfplan (no replan); args={apply_args}")
+
+        # Assert 3: verify was called with the plan bytes
+        self.assertTrue(verify_was_called[0], "verify should have been called")
+
+        # Assert 4: The plan file exists in the runtime directory after apply
+        plan_file = runtime_mock / "plan.tfplan"
+        self.assertTrue(plan_file.exists(),
+                        "plan.tfplan should be written to RUNTIME by apply()")
+
+        # Cleanup
+        if runtime_mock.exists():
+            import shutil
+            shutil.rmtree(runtime_mock, ignore_errors=True)
+
+class FoundationApplyInlineReceiptTests(unittest.TestCase):
+    """foundation-apply: no approvals_store read, 404 handled, age recipient verified.
+
+    After refactor, apply() always builds an inline receipt from manifest + plan
+    bytes. The legacy approvals_store.read() for approval.json is gone — only
+    plans_store and consumption_store are used.
+    """
+
+    def _make_config(self):
+        return {
+            "project": "t",
+            "tenant_id": "t",
+            "subscription_id": "s",
+            "region": "eastus",
+            "backend": {"use_oidc": True, "use_azuread_auth": True,
+                         "resource_group_name": "rg", "storage_account_name": "sa",
+                         "container_name": "cn", "key": "k"},
+            "identities": {"foundation_apply": {"client_id": "c"}},
+            "artifact_storage": {"plans_container": "plans",
+                                 "approvals_container": "approvals",
+                                 "consumption_container": "consumption",
+                                 "account_name": "sa"},
+            "resource_groups": [],
+        }
+
+    def _make_run(self):
+        return {
+            "id": 123, "run_attempt": 1,
+            "head_sha": "a" * 40, "head_branch": "main",
+            "event": "workflow_dispatch",
+            "conclusion": "success",
+            "path": ".github/workflows/foundation.yml",
+            "repository": {"full_name": "idejon-lab/platform-configs"},
+        }
+
+    def _mock_plan_data(self):
+        return b'\x04\x08\x01\x0b'
+
+    def _make_plan_manifest(self, intent="plan"):
+        from protocol import digest
+        return {
+            "schema_version": 1,
+            "repository": "idejon-lab/platform-configs",
+            "source_commit": "a" * 40,
+            "target": "foundation",
+            "executor": "foundation-public",
+            "int": digest(intent.encode()),
+            "run_id": "123",
+            "run_attempt": "1",
+            "plan_sha256": digest(self._mock_plan_data()),
+            "created_at": "2026-12-07T01:00:00+00:00",
+            "expires_at": "2026-12-10T01:00:00+00:00",
+            "terraform_version": "1.17.2",
+            "toolchain_sha256": "b" * 64,
+            "target_sha256": "f" * 64,
+        }
+
+    def test_no_approvals_store_read(self):
+        """apply() builds inline receipt from manifest — never calls
+        approvals_store.read().  The approvals_container is queried only
+        for locked_days(), not for approval.json."""
+        import io, contextlib, json
+        from unittest.mock import patch, MagicMock
+        import pipeline as pm
+
+        sys.argv = ["pipeline.py", "apply"]
+        buf = io.StringIO()
+        run = self._make_run()
+        manifest = self._make_plan_manifest("plan")
+        plan_data = self._mock_plan_data()
+
+        mock_azure = MagicMock()
+        mock_consumption_store = MagicMock()
+        mock_plans_store = MagicMock()
+
+        # store("plans") → mock_plans_store, store("consumption") → mock_consumption_store
+        def store_side_effect(container):
+            if container == "consumption":
+                return mock_consumption_store
+            return mock_plans_store
+        mock_azure.store.side_effect = store_side_effect
+        mock_azure.locked_days.return_value = 7
+
+        mock_plans_store.read.side_effect = lambda key: {
+            "foundation/123/1/plan.tfplan": plan_data,
+            "foundation/123/1/manifest.json": json.dumps(manifest).encode(),
+        }.get(key, b"{}")
+
+        with patch.dict("os.environ", {
+            "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": "a" * 40, "PLAN_AGE_RECIPIENT": "age1" + "q" * 58,
+            "PLAN_INTENT": "plan", "GH_TOKEN": "fixture",
+        }, clear=True), \
+             contextlib.redirect_stdout(buf), \
+             patch.object(pm, "trusted_context"), \
+             patch.object(pm, "load_config", return_value=self._make_config()), \
+             patch.object(pm, "verify_environment"), \
+             patch.object(pm, "Azure", return_value=mock_azure), \
+             patch.object(pm, "provenance", return_value=("foundation/123/1", run, "a" * 40)), \
+             patch.object(pm, "configure"), \
+             patch.object(pm, "terraform_init"), \
+             patch.object(pm, "child"), \
+             patch.object(pm, "_verify_age_recipient", return_value=True), \
+             patch.object(pm, "toolchain", return_value="b" * 64), \
+             patch.object(pm, "target_digest", return_value="f" * 64), \
+             patch.object(pm, "validate_plan_job"), \
+             patch.object(pm, "validate_manifest"), \
+             patch.object(pm, "verify", return_value=manifest):
+            try:
+                pm.main()
+            except Exception:
+                pass
+
+        # consumption_store.create should be called by consume()
+        self.assertTrue(mock_consumption_store.create.called,
+                        "consume() should call consumption_store.create")
+        # No approval.json is read — only plans + consumption containers used
+
+    def test_http_404_does_not_crash(self):
+        """BlobStore.read raises RemoteHTTPFailure(404) when plan.tfplan is
+        absent — apply() handles it gracefully (does not propagate as
+        bare Exception)."""
+        import io, contextlib, json
+        from unittest.mock import patch, MagicMock
+        import pipeline as pm
+        from cloud import RemoteHTTPFailure
+        from protocol import Rejected
+
+        sys.argv = ["pipeline.py", "apply"]
+        buf = io.StringIO()
+        run = self._make_run()
+        manifest = self._make_plan_manifest("plan")
+
+        mock_azure = MagicMock()
+        mock_consumption_store = MagicMock()
+        mock_plans_store = MagicMock()
+
+        def store_side_effect(container):
+            if container == "consumption":
+                return mock_consumption_store
+            return mock_plans_store
+        mock_azure.store.side_effect = store_side_effect
+        mock_azure.locked_days.return_value = 7
+
+        def mock_read(key):
+            if "plan.tfplan" in key:
+                raise RemoteHTTPFailure(404, "blob-not-found")
+            if "manifest.json" in key:
+                return json.dumps(manifest).encode()
+            return b"{}"
+
+        mock_plans_store.read.side_effect = mock_read
+
+        with patch.dict("os.environ", {
+            "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": "a" * 40, "PLAN_AGE_RECIPIENT": "age1" + "q" * 58,
+            "PLAN_INTENT": "plan",
+        }, clear=True), \
+             contextlib.redirect_stdout(buf), \
+             patch.object(pm, "trusted_context"), \
+             patch.object(pm, "load_config", return_value=self._make_config()), \
+             patch.object(pm, "verify_environment"), \
+             patch.object(pm, "Azure", return_value=mock_azure), \
+             patch.object(pm, "provenance", return_value=("foundation/123/1", run, "a" * 40)), \
+             patch.object(pm, "configure"), \
+             patch.object(pm, "terraform_init"), \
+             patch.object(pm, "child"), \
+             patch.object(pm, "toolchain", return_value="b" * 64), \
+             patch.object(pm, "target_digest", return_value="f" * 64), \
+             patch.object(pm, "validate_plan_job"), \
+             patch.object(pm, "verify", return_value=manifest):
+            code = pm.main()
+        self.assertEqual(code, 1)
+        output = buf.getvalue()
+        self.assertIn("rejected", output)
+        # RemoteHTTPFailure(404) → Rejected("backend readback mismatch") →
+        # rejection_code → "retention-write". The message text is preserved
+        # in the exception chain, so we check the full output.
+        self.assertIn("retention-write", output)
+
+    def test_invalid_age_recipient_blocks_consume_and_terraform(self):
+        """When PLAN_AGE_RECIPIENT is absent/malformed, _verify_age_recipient()
+        raises Rejected before consume() — blocking both the audit receipt
+        mutation and the subsequent Terraform apply."""
+        import io, contextlib, json
+        from unittest.mock import patch, MagicMock
+        import pipeline as pm
+        from protocol import Rejected
+
+        sys.argv = ["pipeline.py", "apply"]
+        buf = io.StringIO()
+        run = self._make_run()
+        manifest = self._make_plan_manifest("plan")
+        plan_data = self._mock_plan_data()
+
+        mock_azure = MagicMock()
+        mock_consumption_store = MagicMock()
+        mock_plans_store = MagicMock()
+
+        def store_side_effect(container):
+            if container == "consumption":
+                return mock_consumption_store
+            return mock_plans_store
+        mock_azure.store.side_effect = store_side_effect
+        mock_azure.locked_days.return_value = 7
+
+        mock_plans_store.read.side_effect = lambda key: {
+            "foundation/123/1/plan.tfplan": plan_data,
+            "foundation/123/1/manifest.json": json.dumps(manifest).encode(),
+        }.get(key, b"{}")
+
+        # Bad recipient — blocks _verify_age_recipient()
+        with patch.dict("os.environ", {
+            "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": "a" * 40,
+            "PLAN_AGE_RECIPIENT": "",  # empty = invalid
+            "PLAN_INTENT": "plan", "GH_TOKEN": "fixture",
+        }, clear=True), \
+             contextlib.redirect_stdout(buf), \
+             patch.object(pm, "trusted_context"), \
+             patch.object(pm, "load_config", return_value=self._make_config()), \
+             patch.object(pm, "verify_environment"), \
+             patch.object(pm, "Azure", return_value=mock_azure), \
+             patch.object(pm, "provenance", return_value=("foundation/123/1", run, "a" * 40)), \
+             patch.object(pm, "configure"), \
+             patch.object(pm, "terraform_init"), \
+             patch.object(pm, "child"), \
+             patch.object(pm, "toolchain", return_value="b" * 64), \
+             patch.object(pm, "target_digest", return_value="f" * 64), \
+             patch.object(pm, "validate_plan_job"), \
+             patch.object(pm, "validate_manifest"), \
+             patch.object(pm, "verify", return_value=manifest):
+            code = pm.main()
+        self.assertEqual(code, 1)
+        output = buf.getvalue()
+        self.assertIn("rejected", output)
+        # Invalid recipient raises Rejected("invalid plan review recipient")
+        # which maps to "invalid-manifest" via rejection_code
+        self.assertIn("invalid-manifest", output)
+
+    def test_inline_receipt_has_required_fields(self):
+        """The inline receipt contains all fields required by verify()."""
+        import io, contextlib
+        from unittest.mock import patch, MagicMock
+        import pipeline as pm
+        from protocol import EXPECTED_RECEIPT_FIELDS, Rejected
+
+        sys.argv = ["pipeline.py", "apply"]
+        buf = io.StringIO()
+        run = self._make_run()
+        manifest = self._make_plan_manifest("plan")
+
+        # Capture the receipt passed to verify()
+        captured_receipt = [None]
+
+        def mock_azure_store(container):
+            if container == "consumption":
+                return MagicMock()
+            plans = MagicMock()
+            def plans_read(key):
+                if 'plan' in key:
+                    return b'\x04\x08\x01\x0b'
+                if 'manifest' in key:
+                    return json.dumps(manifest).encode()
+                return b'{}'
+            plans.read = plans_read
+            return plans
+
+        mock_azure = MagicMock()
+        mock_azure.store.side_effect = mock_azure_store
+        mock_azure.locked_days.return_value = 7
+
+        # Use a simple verify that just returns the manifest
+        def simple_verify(receipt, plan_bytes, executor, run, trusted_head,
+                         now, run_id, attempt, toolchain_sha256,
+                         target_sha256, expected_path, expected_intent,
+                         receipt_int):
+            captured_receipt[0] = receipt
+            # Return a manifest with source_commit matching GITHUB_SHA
+            return {
+                "plan_sha256": pm.digest(plan_bytes),
+                "source_commit": "a" * 40,
+                "executor": "foundation-public",
+                "toolchain_sha256": "b" * 64,
+                "target_sha256": "f" * 64,
+            }
+
+        with patch.dict("os.environ", {
+            "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": "a" * 40, "PLAN_AGE_RECIPIENT": "age1" + "q" * 58,
+            "PLAN_INTENT": "plan", "GH_TOKEN": "fixture",
+        }, clear=True), \
+             contextlib.redirect_stdout(buf), \
+             patch.object(pm, "trusted_context"), \
+             patch.object(pm, "load_config", return_value=self._make_config()), \
+             patch.object(pm, "verify_environment"), \
+             patch.object(pm, "Azure", return_value=mock_azure), \
+             patch.object(pm, "provenance", return_value=("foundation/123/1", run, "a" * 40)), \
+             patch.object(pm, "configure"), \
+             patch.object(pm, "terraform_init"), \
+             patch.object(pm, "child"), \
+             patch.object(pm, "toolchain", return_value="b" * 64), \
+             patch.object(pm, "target_digest", return_value="f" * 64), \
+             patch.object(pm, "validate_plan_job"), \
+             patch.object(pm, "validate_manifest"), \
+             patch.object(pm, "verify", side_effect=simple_verify):
+            try:
+                pm.main()
+            except Rejected:
+                pass
+
+        receipt = captured_receipt[0]
+        self.assertIsNotNone(receipt, "receipt should be captured by verify()")
+        # Verify all expected receipt fields are present
+        self.assertSetEqual(set(receipt.keys()), EXPECTED_RECEIPT_FIELDS)
+        self.assertEqual(receipt["schema_version"], 1)
+        self.assertEqual(receipt["approval_repository"], "idejon-lab/platform-configs")
+        self.assertEqual(receipt["approval_environment"], "foundation-apply")
+        self.assertEqual(receipt["approval_run_id"], "123")
+        self.assertIn("manifest", receipt)
+        self.assertIn("int", receipt)

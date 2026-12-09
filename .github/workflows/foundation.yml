@@ -1,13 +1,17 @@
-name: Foundation
+name: Terraform
 on:
   workflow_dispatch:
     inputs:
       operation:
-        description: "plan | apply | import | destroy-plan | destroy-apply"
+        description: "Operation: plan, apply, import, destroy-plan, or destroy-apply"
         required: true
         type: choice
-        options: [plan, apply, import, destroy-plan, destroy-apply]
-        default: plan
+        options:
+          - plan
+          - apply
+          - import
+          - destroy-plan
+          - destroy-apply
       import_address:
         description: "Terraform resource address (e.g. azurerm_virtual_machine_extension.k3s_ready)"
         required: false
@@ -16,76 +20,127 @@ on:
         description: "Azure resource ID shape"
         required: false
         type: string
-
 permissions:
   contents: read
-  id-token: write
-
+  actions: read
 concurrency:
   group: foundation-state
   cancel-in-progress: false
-
 jobs:
-  terraform:
-    if: vars.PLATFORM_DEPLOYMENT_ENABLED == 'true'
+  prove:
+    if: github.repository == 'idejon-lab/platform-configs' && github.ref == 'refs/heads/main' && vars.PLATFORM_DEPLOYMENT_ENABLED == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    environment: ${{ (contains(inputs.operation, 'plan')) && 'foundation-plan' || 'foundation-apply' }}
-
+    environment: foundation-plan
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PLATFORM_DEPLOYMENT_ENABLED: ${{ vars.PLATFORM_DEPLOYMENT_ENABLED }}
+      BOOTSTRAP_RECEIPT_JSON: ${{ secrets.BOOTSTRAP_RECEIPT_JSON }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: python3 scripts/pipeline.py verify-plan
+      - name: Verify environment policy
+        run: python3 scripts/pipeline.py verify-plan
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: encrypted-prove-diagnostic
+          path: platform-configs/prove-transcript.tar.age
+          retention-days: 1
+          if-no-files-found: warn
+  plan:
+    if: github.repository == 'idejon-lab/platform-configs' && github.ref == 'refs/heads/main' && vars.PLATFORM_DEPLOYMENT_ENABLED == 'true'
+    needs: prove
+    runs-on: ubuntu-24.04
+    environment: foundation-plan
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
     env:
       GH_TOKEN: ${{ github.token }}
       PLATFORM_DEPLOYMENT_ENABLED: ${{ vars.PLATFORM_DEPLOYMENT_ENABLED }}
       BOOTSTRAP_RECEIPT_JSON: ${{ secrets.BOOTSTRAP_RECEIPT_JSON }}
       FOUNDATION_TFVARS_JSON: ${{ secrets.FOUNDATION_TFVARS_JSON }}
       PLAN_AGE_RECIPIENT: ${{ vars.PLAN_AGE_RECIPIENT }}
-      PLAN_INTENT: ${{ ((inputs.operation == 'destroy-plan') || (inputs.operation == 'destroy-apply')) && 'destroy-plan' || ((inputs.operation == 'import') && 'import' || 'plan') }}
-      IMPORT_ADDRESS: ${{ inputs.import_address }}
-      IMPORT_RESOURCE_ID: ${{ inputs.import_resource_id }}
-
+      PLAN_INTENT: ${{ ((github.event.inputs.operation == 'destroy-plan') || (github.event.inputs.operation == 'destroy-apply')) && 'destroy-plan' || ((github.event.inputs.operation == 'import') && 'import' || 'plan') }}
+      IMPORT_ADDRESS: ${{ github.event.inputs.import_address }}
+      IMPORT_RESOURCE_ID: ${{ github.event.inputs.import_resource_id }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
           path: platform-configs
-
-      - name: Install Terraform & age
-        run: |
-          TF_VER=1.17.2
-          TF_URL="https://releases.hashicorp.com/terraform/${TF_VER}/terraform_${TF_VER}_linux_amd64.zip"
-          sudo mkdir -p /opt/terraform
-          if [ ! -f /opt/terraform/terraform ]; then
-            wget -qO- "$TF_URL" | sudo unzip -qo - -d /opt/terraform
-          fi
-          echo "/opt/terraform" >> $GITHUB_PATH
-          terraform version
-          sudo apt-get update -qq && sudo apt-get install -y age
-          age --version
-
-      - name: Verify plan prerequisites
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: 1.17.2
+          terraform_wrapper: false
+      - name: Install age from Ubuntu
+        run: sudo apt-get update -qq && sudo apt-get install -y age
+      - working-directory: platform-configs
+        run: python3 scripts/pipeline.py ${{ (github.event.inputs.operation == 'destroy-plan') && 'destroy-plan' || (github.event.inputs.operation == 'import') && 'import-plan' || 'plan' }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: encrypted-plan-review
+          path: platform-configs/plan-review.tar.gz.age
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: encrypted-plan-diagnostic
+          path: platform-configs/plan-transcript.tar.age
+          retention-days: 1
+          if-no-files-found: warn
+  apply:
+    if: github.repository == 'idejon-lab/platform-configs' && github.ref == 'refs/heads/main' && vars.PLATFORM_DEPLOYMENT_ENABLED == 'true' && ((github.event.inputs.operation == 'apply') || (github.event.inputs.operation == 'destroy-apply') || (github.event.inputs.operation == 'import')) && needs.prove.result == 'success' && needs.plan.result == 'success'
+    needs: [prove, plan]
+    runs-on: ubuntu-24.04
+    environment: foundation-apply
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PLATFORM_DEPLOYMENT_ENABLED: ${{ vars.PLATFORM_DEPLOYMENT_ENABLED }}
+      BOOTSTRAP_RECEIPT_JSON: ${{ secrets.BOOTSTRAP_RECEIPT_JSON }}
+      PLAN_AGE_RECIPIENT: ${{ vars.PLAN_AGE_RECIPIENT }}
+      PLAN_INTENT: ${{ (github.event.inputs.operation == 'destroy-apply') && 'destroy-plan' || (github.event.inputs.operation == 'import') && 'import' || 'plan' }}
+      IMPORT_ADDRESS: ${{ github.event.inputs.import_address }}
+      IMPORT_RESOURCE_ID: ${{ github.event.inputs.import_resource_id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          path: platform-configs
+      - name: Verify plan job succeeded
         working-directory: platform-configs
-        if: inputs.operation == 'plan' || inputs.operation == 'destroy-plan' || inputs.operation == 'import'
-        run: python3 scripts/pipeline.py verify-plan
-
-      - name: Terraform plan
-        working-directory: platform-configs
-        if: inputs.operation == 'plan' || inputs.operation == 'destroy-plan' || inputs.operation == 'import'
-        run: python3 scripts/pipeline.py ${{ (inputs.operation == 'destroy-plan') && 'destroy-plan' || (inputs.operation == 'import') && 'import-plan' || 'plan' }}
-
-      - name: Terraform apply
-        working-directory: platform-configs
-        if: contains(inputs.operation, 'apply') || inputs.operation == 'import'
-        run: python3 scripts/pipeline.py ${{ (inputs.operation == 'destroy-apply') && 'destroy-apply' || (inputs.operation == 'import') && 'import' || 'apply' }}
-
+        run: python3 scripts/pipeline.py verify-apply
       - name: Validate environment policy
         working-directory: platform-configs
-        if: contains(inputs.operation, 'apply') || inputs.operation == 'import'
         run: python3 scripts/pipeline.py verify-apply
-
-      - name: Upload encrypted artifacts
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: 1.17.2
+          terraform_wrapper: false
+      - name: Install age from Ubuntu
+        run: sudo apt-get update -qq && sudo apt-get install -y age
+      - working-directory: platform-configs
+        run: python3 scripts/pipeline.py ${{ (github.event.inputs.operation == 'destroy-apply') && 'destroy-apply' || (github.event.inputs.operation == 'import') && 'import' || 'apply' }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
-        working-directory: platform-configs
-        run: |
-          for f in plan-review.tar.gz.age plan-transcript.tar.age apply-transcript.tar.age prove-transcript.tar.age; do
-            [ -f "$f" ] && echo "::debug::Uploading $f"
-          done
+        with:
+          name: encrypted-apply-transcript
+          path: platform-configs/apply-transcript.tar.age
+          retention-days: 1
+          if-no-files-found: error

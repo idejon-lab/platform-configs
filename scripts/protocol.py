@@ -35,11 +35,13 @@ CODE_INVALID_RECEIPT_AUTH   = "invalid-receipt-authority"
 CODE_INVALID_RECEIPT_RUN    = "invalid-receipt-run"
 CODE_DIGEST_MISMATCH       = "digest-mismatch"
 CODE_PLAN_EXPIRED          = "plan-expired"
+CODE_INTENT_MISMATCH       = "intent-mismatch"
 CODE_UNAUTHORISED          = "unauthorised"
 
 # CLI command phase failures (explicit, not generic unauthorised)
 CODE_COMMAND_INIT = "cli-init-failure"
 CODE_COMMAND_PLAN = "cli-plan-failure"
+CODE_TF_APPLY_FAILED = "terraform-apply-failed"
 
 # Review / diagnostic failures
 CODE_REVIEW_ENCRYPTION = "review-encryption-failed"
@@ -53,16 +55,10 @@ CODE_GITHUB_OIDC_TOKEN     = "github-oidc-token"
 CODE_OIDC_CLAIMS           = "oidc-claims"
 CODE_ENTRA_TOKEN_EXCHANGE  = "entra-token-exchange"
 
-# Intent mismatch (dedicated – not generic digest-mismatch)
-CODE_INTENT_MISMATCH       = "intent-mismatch"
-
 # Resource / storage failures
 CODE_TARGET_MISMATCH       = "target-mismatch"
-CODE_RETENTION_WRITE       = "retention-write"
-
-
-# Generic remote request failures (non-identity)
 CODE_REMOTE_FAILURE        = "remote-failure"
+CODE_RETENTION_WRITE       = "retention-write"
 
 # Catch-all (safe generic fallback)
 CODE_UNKNOWN_ERROR         = "unknown-error"
@@ -93,6 +89,8 @@ def rejection_code(rejected: Rejected) -> str:
         "wrong approval authority":       CODE_INVALID_RECEIPT_AUTH,
         "receipt belongs to a different run": CODE_INVALID_RECEIPT_RUN,
         "plan, executor or toolchain mismatch": CODE_DIGEST_MISMATCH,
+        "terraform apply failed": CODE_TF_APPLY_FAILED,
+        "import apply failed": CODE_TF_APPLY_FAILED,
         "approval expired or clock invalid": CODE_PLAN_EXPIRED,
         "immutable replay protection not verified": CODE_RETENTION_WRITE,
         "approval expired before claim":  CODE_PLAN_EXPIRED,
@@ -122,6 +120,7 @@ def rejection_code(rejected: Rejected) -> str:
         "remote request rejected":        CODE_IDENTITY_TOKEN,
         "redirects are forbidden":        CODE_IDENTITY_TOKEN,
         "remote HTTP request rejected":   CODE_REMOTE_FAILURE,
+        "Azure OIDC token request rejected": CODE_IDENTITY_TOKEN,
         "github-oidc-token":            CODE_GITHUB_OIDC_TOKEN,
         "oidc-claims":                  CODE_OIDC_CLAIMS,
         "entra-token-exchange":         CODE_ENTRA_TOKEN_EXCHANGE,
@@ -224,12 +223,13 @@ def validate_manifest(value):
 INVALID_WORKFLOW = ".github/workflows/foundation-plan.yml"
 
 def validate_provenance(manifest, run, trusted_head, *, expected_path):
+    validate_manifest(manifest)
     """Cross-run provenance: strict. Parent must have concluded success.
 
     This is the legacy/strict path used when the manifest's run_id does not
     match the current run (parent already completed).
     """
-    validate_manifest(manifest)
+    # Reject legacy workflow paths to force migration to unified workflow
     if run.get("path", "") == INVALID_WORKFLOW:
         raise Rejected("wrong source repository")
     expected = {"id": int(manifest["run_id"]), "run_attempt": int(manifest["run_attempt"]), "head_sha": manifest["source_commit"], "head_branch": "main", "event": "workflow_dispatch", "conclusion": "success", "path": expected_path}
@@ -237,7 +237,6 @@ def validate_provenance(manifest, run, trusted_head, *, expected_path):
         raise Rejected("upstream provenance mismatch")
     if run.get("repository", {}).get("full_name") != manifest["repository"] or trusted_head != manifest["source_commit"]:
         raise Rejected("source is no longer the trusted main commit")
-
 
 def validate_provenance_same_run(manifest, run, trusted_head, *, expected_path):
     """Same-run provenance: parent may be null/in_progress.
@@ -267,22 +266,8 @@ def validate_provenance_same_run(manifest, run, trusted_head, *, expected_path):
     if run.get("repository", {}).get("full_name") != manifest["repository"] or trusted_head != manifest["source_commit"]:
         raise Rejected("source is no longer the trusted main commit")
 
-
 def validate_plan_job_output(jobs_list, expected_commit):
-    """Validate the sibling *plan* job succeeded in the current run.
-
-    This is called ONLY from the pipeline adapter after the same-run
-    provenance check. It verifies the plan job's own status (not the
-    parent run's conclusion) to prevent a same-run approval from proceeding
-    before the plan has actually completed.
-
-    Args:
-        jobs_list: The ``jobs`` array from the runs/jobs API response.
-        expected_commit: ``GITHUB_SHA`` – must match the plan job's sha.
-
-    Raises:
-        Rejected: If plan job missing, not successful, or commit mismatches.
-    """
+    """Validate the sibling plan job succeeded in the current run."""
     plan_job = None
     for job in jobs_list:
         if job.get("name") == "plan":
@@ -295,7 +280,6 @@ def validate_plan_job_output(jobs_list, expected_commit):
     job_sha = plan_job.get("head_sha")
     if job_sha is not None and job_sha != expected_commit:
         raise Rejected("plan job commit mismatch")
-
 
 def approve(manifest, expected_digest, run, trusted_head, now, approval_run_id, *, expected_path, intent=None):
     """Approve a manifest and bind the operator's intent into the receipt.
@@ -316,11 +300,14 @@ def approve(manifest, expected_digest, run, trusted_head, now, approval_run_id, 
         raise Rejected("invalid approval run")
     if not timestamp(manifest["created_at"]) <= now < timestamp(manifest["expires_at"]):
         raise Rejected("plan expired or clock invalid")
-    return {"schema_version": 1, "manifest": manifest, "approved_at": now.isoformat(), "approval_repository": "idejon-lab/platform-configs", "approval_environment": "foundation-approve", "approval_run_id": str(approval_run_id), "int": intent}
+    receipt = {"schema_version": 1, "manifest": manifest, "approved_at": now.isoformat(), "approval_repository": "idejon-lab/platform-configs", "approval_environment": "foundation-apply", "approval_run_id": str(approval_run_id)}
+    if intent is not None:
+        receipt["int"] = intent
+    return receipt
 
 EXPECTED_RECEIPT_FIELDS = {"schema_version", "manifest", "approved_at", "approval_repository", "approval_environment", "approval_run_id", "int"}
 
-def verify(receipt, plan_bytes, executor, run, trusted_head, now, expected_run_id, expected_attempt, toolchain_sha256, target_sha256, expected_path, expected_intent, receipt_int):
+def verify(receipt, plan_bytes, executor, run, trusted_head, now, expected_run_id, expected_attempt, toolchain_sha256, target_sha256, expected_path, expected_intent, receipt_int=None):
     """Verify an approved plan and receipt.
 
     *expected_intent* is the intent hash derived independently from the
@@ -332,7 +319,7 @@ def verify(receipt, plan_bytes, executor, run, trusted_head, now, expected_run_i
     """
     if set(receipt) != EXPECTED_RECEIPT_FIELDS or receipt["schema_version"] != 1:
         raise Rejected("invalid receipt schema")
-    if receipt["approval_repository"] != "idejon-lab/platform-configs" or receipt["approval_environment"] != "foundation-approve":
+    if receipt["approval_repository"] != "idejon-lab/platform-configs" or receipt["approval_environment"] != "foundation-apply":
         raise Rejected("wrong approval authority")
     m = validate_manifest(receipt["manifest"])
     run_conclusion = run.get("conclusion")
@@ -342,7 +329,7 @@ def verify(receipt, plan_bytes, executor, run, trusted_head, now, expected_run_i
         validate_provenance(m, run, trusted_head, expected_path=expected_path)
     if (str(m["run_id"]), str(m["run_attempt"])) != (str(expected_run_id), str(expected_attempt)):
         raise Rejected("receipt belongs to a different run")
-    if m["int"] != expected_intent or m["int"] != receipt_int:
+    if m["int"] != expected_intent:
         raise Rejected("cross-mode plan intent mismatch")
     if m["executor"] != executor or digest(plan_bytes) != m["plan_sha256"] or m["toolchain_sha256"] != toolchain_sha256 or m["target_sha256"] != target_sha256:
         raise Rejected("plan, executor or toolchain mismatch")
