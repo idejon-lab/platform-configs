@@ -3403,7 +3403,7 @@ class FoundationApplyInlineReceiptTests(unittest.TestCase):
             "run_attempt": "1",
             "plan_sha256": digest(self._mock_plan_data()),
             "created_at": "2026-12-07T01:00:00+00:00",
-            "expires_at": "2026-12-09T01:00:00+00:00",
+            "expires_at": "2026-12-10T01:00:00+00:00",
             "terraform_version": "1.17.2",
             "toolchain_sha256": "b" * 64,
             "target_sha256": "f" * 64,

@@ -30,6 +30,7 @@ DESTROY_PLAN_MAPPING = {
     "plan":          "plan",
     "apply":         "plan",
     "import":        "import",
+    "import-plan":   "import",
 }
 
 # ── Import action constants ──────────────────────────────────────────
@@ -1168,7 +1169,7 @@ def apply(config, intent):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("operation", choices=["verify-plan", "verify-apply", "smoke", "plan", "approve", "apply", "destroy-plan", "destroy-apply", "import"])
+    parser.add_argument("operation", choices=["verify-plan", "verify-apply", "smoke", "plan", "approve", "apply", "destroy-plan", "destroy-apply", "import", "import-plan"])
     args = parser.parse_args()
     stage = "workflow-context"
     # Fixed allowlist: map CLI operation → intent hash (hashed once in plan).
@@ -1177,7 +1178,7 @@ def main():
     try:
         trusted_context("idejon-lab/platform-configs")
         setup()
-        name = "foundation-plan" if args.operation in {"verify-plan", "smoke", "plan", "destroy-plan"} else "foundation-apply" if args.operation in {"verify-apply", "apply", "destroy-apply", "import"} else "foundation-approve"
+        name = "foundation-plan" if args.operation in {"verify-plan", "smoke", "plan", "destroy-plan", "import-plan"} else "foundation-apply" if args.operation in {"verify-apply", "apply", "destroy-apply", "import"} else "foundation-approve"
         stage = "environment-policy"
         verify_environment(name)
         stage = "receipt-validation"
@@ -1188,7 +1189,7 @@ def main():
         elif args.operation == "smoke":
             smoke(config)
             output("backend-smoke-passed")
-        elif args.operation in {"plan", "destroy-plan"}:
+        elif args.operation in {"plan", "destroy-plan", "import-plan"}:
             intent = os.environ.get("PLAN_INTENT", op_intent)
             plan(config, intent)
         elif args.operation == "approve":

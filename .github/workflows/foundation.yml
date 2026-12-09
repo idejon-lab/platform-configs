@@ -71,6 +71,8 @@ jobs:
       FOUNDATION_TFVARS_JSON: ${{ secrets.FOUNDATION_TFVARS_JSON }}
       PLAN_AGE_RECIPIENT: ${{ vars.PLAN_AGE_RECIPIENT }}
       PLAN_INTENT: ${{ ((github.event.inputs.operation == 'destroy-plan') || (github.event.inputs.operation == 'destroy-apply')) && 'destroy-plan' || ((github.event.inputs.operation == 'import') && 'import' || 'plan') }}
+      IMPORT_ADDRESS: ${{ github.event.inputs.import_address }}
+      IMPORT_RESOURCE_ID: ${{ github.event.inputs.import_resource_id }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -83,7 +85,7 @@ jobs:
       - name: Install age from Ubuntu
         run: sudo apt-get update -qq && sudo apt-get install -y age
       - working-directory: platform-configs
-        run: python3 scripts/pipeline.py ${{ (github.event.inputs.operation == 'destroy-plan') && 'destroy-plan' || (github.event.inputs.operation == 'import') && 'import' || 'plan' }}
+        run: python3 scripts/pipeline.py ${{ (github.event.inputs.operation == 'destroy-plan') && 'destroy-plan' || (github.event.inputs.operation == 'import') && 'import-plan' || 'plan' }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
