@@ -784,9 +784,6 @@ def _finalizer(store, key, log, manifest, operation="apply"):
     success or failure.  Azure diagnostic uploads are handled by
     main() in its finally block (terminal emission).
 
-    The best-effort age side-channel encrypts the archive to the
-    known cipher path when a valid recipient key is present.
-
     Args:
         store: Azure blob store for archival.
         key: Blob key prefix (e.g. "foundation/123/1").
@@ -801,10 +798,6 @@ def _finalizer(store, key, log, manifest, operation="apply"):
             with tarfile.open(archive, "w") as tar:
                 tar.add(log, arcname=operation + ".log")
             store.create(key + "/" + archive_key, archive.read_bytes())
-
-            # Best-effort age side-channel: encrypt archive → cipher.
-            cipher = ROOT / "plan-transcript.tar.age"
-            _try_age_encrypt_and_warn(archive, cipher, operation + "-diagnostic")
         except Exception:
             print("warning: archival failed")
 

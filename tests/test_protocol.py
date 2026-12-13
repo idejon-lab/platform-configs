@@ -1190,7 +1190,7 @@ class FinalizerTests(unittest.TestCase):
             archive_tar.unlink(missing_ok=True)
 
     def test_finalizer_with_manifest_calls_plan_diagnostic(self):
-        """_finalizer(manifest=dict, operation="plan") performs Azure archival only."""
+        """_finalizer(manifest=dict, operation="plan") performs Azure archival only (zero encryption)."""
         import sys
         from pathlib import Path
         from unittest.mock import MagicMock, patch
@@ -1218,11 +1218,9 @@ class FinalizerTests(unittest.TestCase):
             archive_call = fake_store.create.call_args
             self.assertIn("archive-plan.tar", archive_call[0][0])
 
-            # The _age_encrypt cipher path is best-effort; verify the key param
-            # when present, but don't require it for archival success.
-            cp = mock_encrypt.call_args.kwargs.get("cipher_path", "")
-            if cp:
-                self.assertTrue(str(cp).endswith("plan-transcript.tar.age"))
+            # _age_encrypt is NOT called by _finalizer (zero encryption).
+            self.assertEqual(mock_encrypt.call_count, 0,
+                             "_age_encrypt should not be called when _finalizer is archive-only")
         finally:
             log_path.unlink(missing_ok=True)
             cipher.unlink(missing_ok=True)
@@ -1290,7 +1288,7 @@ class FinalizerTests(unittest.TestCase):
             with patch.dict("os.environ", {"PLAN_AGE_RECIPIENT": "badkey"}, clear=True):
                 _finalizer(store, "foundation/123/1", log_path, manifest=None, operation="plan")
 
-            self.assertFalse(cipher.exists(), "cipher absent when recipient is invalid")
+            self.assertFalse(cipher.exists(), "cipher absent (no encryption)")
             store.create.assert_called()
         finally:
             log_path.unlink(missing_ok=True)
@@ -1298,10 +1296,9 @@ class FinalizerTests(unittest.TestCase):
             diag_tar.unlink(missing_ok=True)
 
     def test_finalizer_manifest_none_age_roundtrip(self):
-        """End-to-end: _finalizer(manifest=None) performs Azure archival only.
+        """End-to-end: _finalizer(manifest=None) performs Azure archival only (no cipher).
 
-        Verifies that Azure archival runs with manifest=None and that the
-        cipher side-channel (when age binaries are available) is best-effort.
+        Verifies that Azure archival runs with manifest=None.
         Uses a disposable age key in a secure temp dir.
         Skips gracefully when age binaries are unavailable.
         """
@@ -1323,7 +1320,7 @@ class FinalizerTests(unittest.TestCase):
         if not binaries_ok:
             self.skipTest("age and age-keygen not on PATH")
 
-        # Cleanup any leftover ciphers from prior runs
+        # Cleanup any leftover artifacts from prior runs
         ROOT.joinpath("plan-transcript.tar.age").unlink(missing_ok=True)
         RUNTIME.joinpath("plan-diag.tar").unlink(missing_ok=True)
 
@@ -1368,26 +1365,9 @@ class FinalizerTests(unittest.TestCase):
                     # no separate diagnostic.txt is embedded.
                     self.assertIn("plan.log", names)
 
-                # --- Optional cipher: when age binaries are available the
-                # side-channel _age_encrypt creates a cipher at the known path.
-                # We exercise it, but the core assertion is Azure archival. ---
-                expected_cipher = ROOT / "plan-transcript.tar.age"
-                if expected_cipher.exists():
-                    # Decrypt and verify cipher content.
-                    plaintext_tar = td_path / "decrypted.tar"
-                    dec_result = subprocess.run(
-                        [_age_path, "-d", "-i", str(td_path / "seed.key"), "-o", str(plaintext_tar), str(expected_cipher)],
-                        capture_output=True, text=True,
-                    )
-                    self.assertEqual(dec_result.returncode, 0, "age decrypt succeeded")
-                    self.assertTrue(plaintext_tar.exists())
-
-                    with tarfile.open(plaintext_tar, "r") as tar:
-                        names = tar.getnames()
-                        # The cipher contains the encrypted archive content.
-                        self.assertIn("plan.log", names)
-
-                # cipher existence is asserted but not required for archival success
+                # --- Cipher side-channel is NOT exercised by _finalizer ---
+                # _finalizer is now archive-only; the cipher path may exist from
+                # other operations but is not created or verified here.
 
         finally:
             log_path.unlink(missing_ok=True)
@@ -1397,7 +1377,7 @@ class FinalizerTests(unittest.TestCase):
 
     def test_finalizer_manifest_none_mocked_invocation(self):
         """Fallback when age/age-keygen are unavailable: verify the finalizer
-        performs Azure archival; _age_encrypt is best-effort side-channel.
+        performs Azure archival; _age_encrypt is a best-effort side-channel.
         """
         import os
         import sys
@@ -1426,13 +1406,9 @@ class FinalizerTests(unittest.TestCase):
             create_args = fake_store.create.call_args
             self.assertIn("archive-plan.tar", create_args[0][0])
 
-            # _age_encrypt is a best-effort side-channel; verify it was invoked
-            # when the recipient key is valid (age1...).
-            self.assertEqual(mock_encrypt.call_count, 1)
-            cp = mock_encrypt.call_args.kwargs.get("cipher_path", "")
-            if cp:
-                self.assertTrue(str(cp).endswith("plan-transcript.tar.age"),
-                                f"cipher_path is {cp}")
+            # _age_encrypt is NOT called by _finalizer (zero encryption).
+            self.assertEqual(mock_encrypt.call_count, 0,
+                             "_age_encrypt should not be called when _finalizer is archive-only")
         finally:
             log_path.unlink(missing_ok=True)
             cipher.unlink(missing_ok=True)
