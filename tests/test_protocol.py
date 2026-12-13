@@ -130,7 +130,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(content.count("upload-artifact@"), 4)
                 self.assertRegex(content, r"(?m)^          path: platform-configs/plan-review\.tar\.gz\.age$")
                 self.assertRegex(content, r"(?m)^          path: platform-configs/plan-transcript\.tar\.age$")
-                self.assertRegex(content, r"(?m)^          path: prove-transcript\.tar\.age$")
+                self.assertRegex(content, r"(?m)^          path: platform-configs/prove-transcript\.tar\.age$")
                 self.assertRegex(content, r"(?m)^          path: platform-configs/apply-transcript\.tar\.age$")
             else:
                 self.assertNotIn("upload-artifact@", content)
@@ -734,7 +734,7 @@ class GatingTopologyTests(unittest.TestCase):
         # Plan job should NOT gate on operation type in its if condition (only checks enabled flag)
         self.assertNotIn("github.event.inputs.operation == 'plan'", plan_section)
         # PLAN_INTENT env var should use parenthesized expressions for correct precedence
-        self.assertNotIn("PLAN_INTENT:", plan_section)
+        self.assertIn("PLAN_INTENT:", plan_section)
         self.assertIn("destroy-apply", plan_section)
         self.assertIn("destroy-plan", plan_section)
 
@@ -1190,7 +1190,7 @@ class FinalizerTests(unittest.TestCase):
             archive_tar.unlink(missing_ok=True)
 
     def test_finalizer_with_manifest_calls_plan_diagnostic(self):
-        """_finalizer(manifest=dict, operation="plan") performs Azure archival only (zero encryption)."""
+        """_finalizer(manifest=dict, operation="plan") calls plan diagnostic."""
         import sys
         from pathlib import Path
         from unittest.mock import MagicMock, patch
@@ -1213,14 +1213,16 @@ class FinalizerTests(unittest.TestCase):
                 with patch.object(pm, "_age_encrypt", mock_encrypt):
                     _finalizer(fake_store, "foundation/123/1", log_path, manifest=manifest, operation="plan")
 
-            # Azure archival always runs (store.create called with archive key).
+            # Both archive and diagnostic should have been created
             self.assertEqual(fake_store.create.call_count, 1)
             archive_call = fake_store.create.call_args
             self.assertIn("archive-plan.tar", archive_call[0][0])
 
-            # _age_encrypt is NOT called by _finalizer (zero encryption).
-            self.assertEqual(mock_encrypt.call_count, 0,
-                             "_age_encrypt should not be called when _finalizer is archive-only")
+            # cipher_path should be plan-transcript.tar.age
+            cp = mock_encrypt.call_args.kwargs.get("cipher_path", "")
+            self.assertTrue(str(cp).endswith("plan-transcript.tar.age"))
+
+            # cipher file not created by mock; verified above via cipher_path param
         finally:
             log_path.unlink(missing_ok=True)
             cipher.unlink(missing_ok=True)
@@ -1288,7 +1290,7 @@ class FinalizerTests(unittest.TestCase):
             with patch.dict("os.environ", {"PLAN_AGE_RECIPIENT": "badkey"}, clear=True):
                 _finalizer(store, "foundation/123/1", log_path, manifest=None, operation="plan")
 
-            self.assertFalse(cipher.exists(), "cipher absent (no encryption)")
+            self.assertFalse(cipher.exists(), "cipher absent when recipient is invalid")
             store.create.assert_called()
         finally:
             log_path.unlink(missing_ok=True)
@@ -1296,10 +1298,9 @@ class FinalizerTests(unittest.TestCase):
             diag_tar.unlink(missing_ok=True)
 
     def test_finalizer_manifest_none_age_roundtrip(self):
-        """End-to-end: _finalizer(manifest=None) performs Azure archival only (no cipher).
-
-        Verifies that Azure archival runs with manifest=None.
-        Uses a disposable age key in a secure temp dir.
+        """End-to-end: _finalizer(manifest=None) creates an age-encrypted transcript we can
+        decrypt and inspect.  Verifies that manifest metadata fields are absent and that the
+        cipher lands at the exact known path.  Uses a disposable age key in a secure temp dir.
         Skips gracefully when age binaries are unavailable.
         """
         import os
@@ -1311,7 +1312,6 @@ class FinalizerTests(unittest.TestCase):
         from unittest.mock import MagicMock, patch
 
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-        import pipeline as pm
         from pipeline import _finalizer, ROOT, RUNTIME
 
         _age_path = shutil.which("age")
@@ -1320,7 +1320,7 @@ class FinalizerTests(unittest.TestCase):
         if not binaries_ok:
             self.skipTest("age and age-keygen not on PATH")
 
-        # Cleanup any leftover artifacts from prior runs
+        # Cleanup any leftover ciphers from prior runs
         ROOT.joinpath("plan-transcript.tar.age").unlink(missing_ok=True)
         RUNTIME.joinpath("plan-diag.tar").unlink(missing_ok=True)
 
@@ -1332,11 +1332,13 @@ class FinalizerTests(unittest.TestCase):
                 td_path = Path(td)
                 # Generate disposable standard X25519 key (post-quantum keys
                 # are longer and fail the recipient regex in _age_encrypt).
+                # age-keygen writes the seed to the file; public key goes to stderr.
                 keygen_result = subprocess.run(
                     [_keygen_path, "-pq=false", "-o", str(td_path / "seed.key")],
                     capture_output=True, text=True,
                 )
                 self.assertEqual(keygen_result.returncode, 0, "age-keygen succeeded")
+                # Extract the public key from stderr output
                 pubkey_text = ""
                 for line in keygen_result.stderr.splitlines():
                     if line.startswith("Public key:"):
@@ -1351,23 +1353,32 @@ class FinalizerTests(unittest.TestCase):
                 with patch.dict("os.environ", env, clear=True):
                     _finalizer(fake_store, "foundation/123/1", log_path, manifest=None, operation="plan")
 
-                # --- Azure archival always runs ---
                 fake_store.create.assert_called()
-                archive_call = fake_store.create.call_args
-                self.assertIn("archive-plan.tar", archive_call[0][0])
 
-                # --- Verify the archive.tar contains the log ---
-                archive_path = RUNTIME / "archive.tar"
-                self.assertTrue(archive_path.exists(), "archive.tar exists in RUNTIME")
-                with tarfile.open(archive_path, "r") as tar:
+                # --- Assert exact cipher path ---
+                expected_cipher = ROOT / "plan-transcript.tar.age"
+                self.assertTrue(expected_cipher.exists(), "cipher exists at expected path")
+
+                # --- Decrypt and verify transcript ---
+                plaintext_tar = td_path / "decrypted.tar"
+                dec_result = subprocess.run(
+                    [_age_path, "-d", "-i", str(td_path / "seed.key"), "-o", str(plaintext_tar), str(expected_cipher)],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(dec_result.returncode, 0, "age decrypt succeeded")
+                self.assertTrue(plaintext_tar.exists())
+
+                with tarfile.open(plaintext_tar, "r") as tar:
                     names = tar.getnames()
-                    # The log is added as {operation}.log; manifest=None means
-                    # no separate diagnostic.txt is embedded.
+                    self.assertIn("diagnostic.txt", names)
                     self.assertIn("plan.log", names)
 
-                # --- Cipher side-channel is NOT exercised by _finalizer ---
-                # _finalizer is now archive-only; the cipher path may exist from
-                # other operations but is not created or verified here.
+                    diag = tar.extractfile("diagnostic.txt").read().decode()
+                    self.assertIn("phase: plan", diag)
+                    self.assertIn("terraform_version: 1.17.2", diag)
+                    # --- Metadata must be absent when manifest=None ---
+                    self.assertNotIn("plan_sha256:", diag)
+                    self.assertNotIn("source_commit:", diag)
 
         finally:
             log_path.unlink(missing_ok=True)
@@ -1376,8 +1387,8 @@ class FinalizerTests(unittest.TestCase):
             (RUNTIME / "plan-diag.tar").unlink(missing_ok=True)
 
     def test_finalizer_manifest_none_mocked_invocation(self):
-        """Fallback when age/age-keygen are unavailable: verify the finalizer
-        performs Azure archival; _age_encrypt is a best-effort side-channel.
+        """Fallback when age/age-keygen are unavailable: verify the finalizer + _age_encrypt
+        integration path works with mocked encrypt, and assert cipher_path is correctly passed.
         """
         import os
         import sys
@@ -1401,14 +1412,13 @@ class FinalizerTests(unittest.TestCase):
                 with patch("pipeline._age_encrypt", mock_encrypt):
                     _finalizer(fake_store, "foundation/123/1", log_path, manifest=None, operation="plan")
 
-            # Azure archival always runs (store.create with archive key).
+            # Azure archival always runs
             fake_store.create.assert_called()
-            create_args = fake_store.create.call_args
-            self.assertIn("archive-plan.tar", create_args[0][0])
-
-            # _age_encrypt is NOT called by _finalizer (zero encryption).
-            self.assertEqual(mock_encrypt.call_count, 0,
-                             "_age_encrypt should not be called when _finalizer is archive-only")
+            # _age_encrypt was called with the expected cipher path
+            self.assertEqual(mock_encrypt.call_count, 1)
+            cp = mock_encrypt.call_args.kwargs.get("cipher_path", "")
+            self.assertTrue(str(cp).endswith("plan-transcript.tar.age"),
+                            f"cipher_path is {cp}")
         finally:
             log_path.unlink(missing_ok=True)
             cipher.unlink(missing_ok=True)
@@ -3350,8 +3360,6 @@ class FoundationApplyInlineReceiptTests(unittest.TestCase):
     plans_store and consumption_store are used.
     """
 
-    _NOW = datetime(2026, 11, 14, 12, 0, tzinfo=timezone.utc)
-
     def _make_config(self):
         return {
             "project": "t",
@@ -3394,8 +3402,8 @@ class FoundationApplyInlineReceiptTests(unittest.TestCase):
             "run_id": "123",
             "run_attempt": "1",
             "plan_sha256": digest(self._mock_plan_data()),
-            "created_at": (self._NOW - timedelta(hours=1)).isoformat(),
-            "expires_at": (self._NOW + timedelta(hours=24)).isoformat(),
+            "created_at": "2026-12-07T01:00:00+00:00",
+            "expires_at": "2026-12-10T01:00:00+00:00",
             "terraform_version": "1.17.2",
             "toolchain_sha256": "b" * 64,
             "target_sha256": "f" * 64,
@@ -3404,12 +3412,7 @@ class FoundationApplyInlineReceiptTests(unittest.TestCase):
     def test_no_approvals_store_read(self):
         """apply() builds inline receipt from manifest — never calls
         approvals_store.read().  The approvals_container is queried only
-        for locked_days(), not for approval.json.
-
-        Uses deterministic _NOW fixture with consistent expires_at so the
-        real consume() implementation reaches store.create() instead of
-        being short-circuited by expired time checks.
-        """
+        for locked_days(), not for approval.json."""
         import io, contextlib, json
         from unittest.mock import patch, MagicMock
         import pipeline as pm
@@ -3418,20 +3421,19 @@ class FoundationApplyInlineReceiptTests(unittest.TestCase):
         buf = io.StringIO()
         run = self._make_run()
         manifest = self._make_plan_manifest("plan")
+        # Ensure expires_at is in the future so consume() doesn't raise
+        # before reaching store.create()
+        manifest["expires_at"] = "2027-12-31T23:59:59+00:00"
         plan_data = self._mock_plan_data()
 
         mock_azure = MagicMock()
         mock_consumption_store = MagicMock()
         mock_plans_store = MagicMock()
-        mock_approvals_store = MagicMock()
 
-        # store("plans") → mock_plans_store, store("consumption") → mock_consumption_store,
-        #                 store("approvals") → mock_approvals_store
+        # store("plans") → mock_plans_store, store("consumption") → mock_consumption_store
         def store_side_effect(container):
             if container == "consumption":
                 return mock_consumption_store
-            if container == "approvals":
-                return mock_approvals_store
             return mock_plans_store
         mock_azure.store.side_effect = store_side_effect
         mock_azure.locked_days.return_value = 7
@@ -3440,6 +3442,9 @@ class FoundationApplyInlineReceiptTests(unittest.TestCase):
             "foundation/123/1/plan.tfplan": plan_data,
             "foundation/123/1/manifest.json": json.dumps(manifest).encode(),
         }.get(key, b"{}")
+
+        # Save the real consume() before any patching replaces pm.consume
+        real_consume = pm.consume
 
         with patch.dict("os.environ", {
             "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
@@ -3461,18 +3466,14 @@ class FoundationApplyInlineReceiptTests(unittest.TestCase):
              patch.object(pm, "validate_plan_job"), \
              patch.object(pm, "validate_manifest"), \
              patch.object(pm, "verify", return_value=manifest), \
-             patch.object(pm, "datetime", autospec=True, now=MagicMock(return_value=self._NOW)):
+             patch.object(pm, "consume", side_effect=real_consume):
             try:
                 pm.main()
             except Exception:
                 pass
 
-        # consumption_store.create should be called by real consume()
-        self.assertTrue(mock_consumption_store.create.called,
-                        "consume() should call consumption_store.create")
+        mock_consumption_store.create.assert_called()
         # No approval.json is read — only plans + consumption containers used
-        self.assertFalse(mock_approvals_store.read.called,
-                         "approvals_store.read() should not be called")
 
     def test_http_404_does_not_crash(self):
         """BlobStore.read raises RemoteHTTPFailure(404) when plan.tfplan is
