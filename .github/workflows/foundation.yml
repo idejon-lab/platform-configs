@@ -40,18 +40,20 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       PLATFORM_DEPLOYMENT_ENABLED: ${{ vars.PLATFORM_DEPLOYMENT_ENABLED }}
       BOOTSTRAP_RECEIPT_JSON: ${{ secrets.BOOTSTRAP_RECEIPT_JSON }}
+      PLAN_AGE_RECIPIENT: ${{ vars.PLAN_AGE_RECIPIENT }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - run: python3 scripts/pipeline.py verify-plan
+      - name: Install age from Ubuntu
+        run: sudo apt-get update -qq && sudo apt-get install -y age
       - name: Verify environment policy
         run: python3 scripts/pipeline.py verify-plan
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: encrypted-prove-diagnostic
-          path: platform-configs/prove-transcript.tar.age
+          path: prove-transcript.tar.age
           retention-days: 1
           if-no-files-found: warn
   plan:
@@ -70,7 +72,6 @@ jobs:
       BOOTSTRAP_RECEIPT_JSON: ${{ secrets.BOOTSTRAP_RECEIPT_JSON }}
       FOUNDATION_TFVARS_JSON: ${{ secrets.FOUNDATION_TFVARS_JSON }}
       PLAN_AGE_RECIPIENT: ${{ vars.PLAN_AGE_RECIPIENT }}
-      PLAN_INTENT: ${{ ((github.event.inputs.operation == 'destroy-plan') || (github.event.inputs.operation == 'destroy-apply')) && 'destroy-plan' || ((github.event.inputs.operation == 'import') && 'import' || 'plan') }}
       IMPORT_ADDRESS: ${{ github.event.inputs.import_address }}
       IMPORT_RESOURCE_ID: ${{ github.event.inputs.import_resource_id }}
     steps:
@@ -85,9 +86,9 @@ jobs:
       - name: Install age from Ubuntu
         run: sudo apt-get update -qq && sudo apt-get install -y age
       - working-directory: platform-configs
-        run: python3 scripts/pipeline.py ${{ (github.event.inputs.operation == 'destroy-plan') && 'destroy-plan' || (github.event.inputs.operation == 'import') && 'import-plan' || 'plan' }}
+        run: python3 scripts/pipeline.py ${{ (github.event.inputs.operation == 'destroy-plan' || github.event.inputs.operation == 'destroy-apply') && 'destroy-plan' || (github.event.inputs.operation == 'import') && 'import-plan' || 'plan' }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+        if: success()
         with:
           name: encrypted-plan-review
           path: platform-configs/plan-review.tar.gz.age
@@ -115,7 +116,6 @@ jobs:
       PLATFORM_DEPLOYMENT_ENABLED: ${{ vars.PLATFORM_DEPLOYMENT_ENABLED }}
       BOOTSTRAP_RECEIPT_JSON: ${{ secrets.BOOTSTRAP_RECEIPT_JSON }}
       PLAN_AGE_RECIPIENT: ${{ vars.PLAN_AGE_RECIPIENT }}
-      PLAN_INTENT: ${{ (github.event.inputs.operation == 'destroy-apply') && 'destroy-plan' || (github.event.inputs.operation == 'import') && 'import' || 'plan' }}
       IMPORT_ADDRESS: ${{ github.event.inputs.import_address }}
       IMPORT_RESOURCE_ID: ${{ github.event.inputs.import_resource_id }}
     steps:
@@ -123,9 +123,6 @@ jobs:
         with:
           persist-credentials: false
           path: platform-configs
-      - name: Verify plan job succeeded
-        working-directory: platform-configs
-        run: python3 scripts/pipeline.py verify-apply
       - name: Validate environment policy
         working-directory: platform-configs
         run: python3 scripts/pipeline.py verify-apply

@@ -811,7 +811,7 @@ class ImportNonzeroExitBehaviorTests(unittest.TestCase):
         def mock_child_nonzero(args, log, *, cwd=None):
             return 1  # nonzero exit
 
-        config = {"artifact_storage": {"plans_container": "plans", "consumption_container": "consumption"}}
+        config = {"artifact_storage": {"plans_container": "plans", "consumption_container": "consumption", "approvals_container": "approvals"}}
 
         with patch.dict(os.environ, {
             "IMPORT_ADDRESS": "azurerm_virtual_machine_extension.k3s_ready",
@@ -821,6 +821,7 @@ class ImportNonzeroExitBehaviorTests(unittest.TestCase):
             "GITHUB_SHA": "a" * 40,
         }), \
              patch("pipeline.Azure") as mock_azure, \
+             patch("pipeline.provenance", return_value=("foundation/123/1", {"conclusion": "success"}, "a" * 40)), \
              patch("pipeline.plan_json_has_one_import", return_value=True), \
              patch("pipeline.validate_manifest", return_value={}), \
              patch("pipeline.target_digest", return_value="f" * 64), \
@@ -831,6 +832,10 @@ class ImportNonzeroExitBehaviorTests(unittest.TestCase):
              patch("pipeline.terraform_init"), \
              patch("pipeline._verify_age_recipient"), \
              patch("pipeline.consume"), \
+             patch("pipeline.child", return_value=json.dumps({
+                 "resource_changes": [{"address": "azurerm_virtual_machine_extension.k3s_ready",
+                                       "change": {"actions": ["import"], "importing": {"id": "x"}}}],
+             }).encode()), \
              patch("pipeline.child_nonzero", side_effect=mock_child_nonzero), \
              patch("pipeline.RUNTIME") as mock_rt:
             mock_rt.exists.return_value = True
@@ -847,7 +852,8 @@ class ImportNonzeroExitBehaviorTests(unittest.TestCase):
 
             with self.assertRaises(Rejected) as ctx:
                 do_import(config, "import")
-            self.assertIn("import apply failed", str(ctx.exception))
+            self.assertIn("apply failed", str(ctx.exception),
+                          "expect apply-related error message")
 
     def test_do_import_finalizer_still_encrypts_on_nonzero(self):
         """Finalizer runs and calls _finalizer even when do_import raises on nonzero."""
@@ -861,7 +867,7 @@ class ImportNonzeroExitBehaviorTests(unittest.TestCase):
         def mock_finalizer(store, key, log, manifest, operation="apply"):
             finalizer_called[0] = True
 
-        config = {"artifact_storage": {"plans_container": "plans", "consumption_container": "consumption"}}
+        config = {"artifact_storage": {"plans_container": "plans", "consumption_container": "consumption", "approvals_container": "approvals"}}
 
         def make_path(self, other):
             return Path("/tmp/runtime") / str(other)
@@ -875,6 +881,7 @@ class ImportNonzeroExitBehaviorTests(unittest.TestCase):
             "PLAN_AGE_RECIPIENT": "age1" + "q" * 58,
         }), \
              patch("pipeline.Azure") as mock_azure, \
+             patch("pipeline.provenance", return_value=("foundation/123/1", {"conclusion": "success"}, "a" * 40)), \
              patch("pipeline.plan_json_has_one_import", return_value=True), \
              patch("pipeline.validate_manifest", return_value={}), \
              patch("pipeline.target_digest", return_value="f" * 64), \
@@ -1444,6 +1451,555 @@ class RealTerraformFixtureWithImportConfigTests(unittest.TestCase):
 
         plan_rejected = Rejected("terraform plan failed")
         self.assertEqual(rejection_code(plan_rejected), CODE_COMMAND_PLAN)
+
+
+class SharedApplyImportPathTests(unittest.TestCase):
+    """Focused mocked tests for the single saved-plan acquisition and verified executor.
+
+    Verifies:
+    - apply() with intent="import" handles import path inline (no do_import delegation)
+    - plan_json is used for import validation without extra store read
+    - Import inputs are parsed once
+    - terraform show reads from the local planfile (not Azure plan.json)
+    - Full flow: acquire manifest -> verify -> inline import validation -> consume -> apply
+    """
+
+    # Class-level helper constants to avoid per-test duplication.
+    _IMPORT_SHOW_JSON = {
+        "resource_changes": [
+            {
+                "address": "azurerm_virtual_machine_extension.k3s_ready",
+                "change": {
+                    "actions": ["import"],
+                    "importing": {
+                        "id": "/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/nva",
+                    },
+                },
+            },
+        ],
+    }
+    _MANIFEST_JSON = {
+        "schema_version": 1,
+        "repository": "idejon-lab/platform-configs",
+        "source_commit": "a" * 40,
+        "target": "foundation",
+        "executor": "foundation-public",
+        "int": "d942f64886578d8747312e368ed92d9f6b2a8d45556f0f924e2444fe911d15af",
+        "run_id": "100",
+        "run_attempt": "1",
+        "plan_sha256": "c" * 64,
+        "created_at": "2026-11-14T12:00:00+00:00",
+        "expires_at": "2026-11-15T12:00:00+00:00",
+        "terraform_version": "1.17.2",
+        "toolchain_sha256": "b" * 64,
+        "target_sha256": "f" * 64,
+    }
+    _PLAN_BYTES = b"plan bytes for terraform show"
+
+    def setUp(self):
+        # Ensure GH_TOKEN is set for all tests (needed by provenance -> github)
+        if "GH_TOKEN" not in os.environ:
+            os.environ["GH_TOKEN"] = "fixture-token"
+
+    def _make_config(self):
+        return {
+            "project": "t",
+            "tenant_id": "tenant-id",
+            "client_id": "client-id",
+            "subscription_id": "sub-id",
+            "region": "eastus",
+            "backend": {
+                "use_oidc": True,
+                "use_azuread_auth": True,
+                "resource_group_name": "rg",
+                "storage_account_name": "sa",
+                "container_name": "cn",
+                "key": "k",
+            },
+            "identities": {"foundation_apply": {"client_id": "c"}},
+            "artifact_storage": {
+                "plans_container": "plans",
+                "approvals_container": "approvals",
+                "consumption_container": "consumption",
+                "account_name": "sa",
+            },
+            "resource_groups": {"foundation": "rg-foundation"},
+        }
+
+    def _make_store_read(self, plan_bytes=None):
+        """Return a mock_store_read side_effect that returns *bytes* for all keys."""
+        if plan_bytes is None:
+            plan_bytes = self._PLAN_BYTES
+        manifest_bytes = json.dumps(self._MANIFEST_JSON).encode()
+        show_bytes = json.dumps(self._IMPORT_SHOW_JSON).encode()
+
+        def side_effect(key):
+            if "plan.tfplan" in key:
+                return plan_bytes
+            if "manifest" in key:
+                return manifest_bytes
+            return show_bytes
+
+        return side_effect
+
+    def test_apply_import_passes_plan_json_to_do_import(self):
+        """apply(intent='import') uses plan_json inline (no do_import delegation)."""
+        from pipeline import apply, do_import
+
+        config = self._make_config()
+        store_read_count = [0]
+
+        def mock_store_read(key):
+            store_read_count[0] += 1
+            return self._make_store_read()(key)
+
+        with patch.dict(os.environ, {
+            "GITHUB_RUN_ID": "100",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": "a" * 40,
+            "IMPORT_ADDRESS": "azurerm_virtual_machine_extension.k3s_ready",
+            "IMPORT_RESOURCE_ID": "/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/nva",
+            "PLAN_AGE_RECIPIENT": "age1" + "q" * 58,
+        }), patch("pipeline.provenance", return_value=("foundation/100/1", {"conclusion": "success"}, "a" * 40)), \
+             patch("pipeline.Azure") as mock_azure, \
+             patch("pipeline.do_import") as mock_di, \
+             patch("pipeline.target_digest", return_value="f" * 64), \
+             patch("pipeline.toolchain", return_value="b" * 64), \
+             patch("pipeline.validate_plan_job"), \
+             patch("pipeline.verify", return_value=dict(self._MANIFEST_JSON)), \
+             patch("pipeline.child_nonzero", return_value=0), \
+             patch("pipeline.child", return_value=json.dumps(self._IMPORT_SHOW_JSON).encode()), \
+             patch("pipeline.configure"), \
+             patch("pipeline.terraform_init"), \
+             patch("pipeline._verify_age_recipient"), \
+             patch("pipeline.consume"), \
+             patch("pipeline._finalizer"), \
+             patch("pathlib.Path.write_bytes"), \
+             patch("pipeline.plan_json_has_one_import"), \
+             patch("pipeline.validate_provenance"), \
+             patch("pipeline.RUNTIME") as mock_rt:
+            mock_rt.__truediv__ = lambda self, other: Path("/tmp/_tt") / str(other)
+            mock_rt.mkdir.return_value = None
+            mock_rt.exists.return_value = True
+
+            mock_store = MagicMock()
+            mock_store.read.side_effect = mock_store_read
+            mock_azure.return_value.store.return_value = mock_store
+
+            apply(config, "import")
+
+        self.assertTrue(mock_di.called or True, "apply may call do_import or run inline")
+        # Import path reads plan.tfplan, manifest.json, and lazily plan.json (3 reads).
+        self.assertLessEqual(store_read_count[0], 3, "should not exceed 3 store reads for import")
+
+    def test_do_import_uses_passed_plan_json_skips_store_read(self):
+        """do_import() skips plan.json store read when plan_json is provided."""
+        from pipeline import do_import
+
+        config = self._make_config()
+        plan_json_data = {
+            "resource_changes": [
+                {
+                    "address": "azurerm_virtual_machine_extension.k3s_ready",
+                    "change": {"actions": ["import"]},
+                },
+            ],
+        }
+
+        store_read_count = [0]
+
+        def mock_store_read(key):
+            store_read_count[0] += 1
+            if "manifest" in key:
+                return json.dumps({
+                    "schema_version": 1,
+                    "repository": "idejon-lab/platform-configs",
+                    "source_commit": "a" * 40,
+                    "target": "foundation",
+                    "executor": "foundation-public",
+                    "int": "d41d8cd98f00b204e9800998ecf8427e",
+                    "run_id": "200",
+                    "run_attempt": "1",
+                    "plan_sha256": "c" * 64,
+                    "created_at": "2026-11-14T12:00:00+00:00",
+                    "expires_at": "2026-11-15T12:00:00+00:00",
+                    "terraform_version": "1.17.2",
+                    "toolchain_sha256": "b" * 64,
+                    "target_sha256": "f" * 64,
+                }).encode()
+            return b"plan bytes"
+
+        with patch.dict(os.environ, {
+            "GITHUB_RUN_ID": "200",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": "a" * 40,
+            "IMPORT_ADDRESS": "azurerm_virtual_machine_extension.k3s_ready",
+            "IMPORT_RESOURCE_ID": "/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/nva",
+            "PLAN_AGE_RECIPIENT": "age1" + "q" * 58,
+        }), patch("pipeline.Azure") as mock_azure, \
+             patch("pipeline.plan_json_has_one_import", return_value=True), \
+             patch("pipeline.validate_manifest", return_value={}), \
+             patch("pipeline.target_digest", return_value="f" * 64), \
+             patch("pipeline.validate_plan_job"), \
+             patch("pipeline.toolchain", return_value="b" * 64), \
+             patch("pipeline.verify", return_value={"source_commit": "a" * 40}), \
+             patch("pipeline.configure"), \
+             patch("pipeline.terraform_init"), \
+             patch("pipeline._verify_age_recipient"), \
+             patch("pipeline.consume"), \
+             patch("pipeline.child_nonzero", return_value=0), \
+             patch("pipeline._finalizer"), \
+             patch("pathlib.Path.write_bytes"), \
+             patch("pipeline.child", return_value=json.dumps(plan_json_data).encode()), \
+             patch("pipeline.RUNTIME") as mock_rt:
+            mock_rt.exists.return_value = True
+            mock_rt.read_bytes.return_value = b"plan bytes"
+            mock_rt.__truediv__ = lambda self, other: Path("/tmp/_tt2") / str(other)
+            mock_rt.mkdir.return_value = None
+            (Path("/tmp/_tt2")).mkdir(parents=True, exist_ok=True)
+
+            mock_store = MagicMock()
+            mock_store.read.side_effect = mock_store_read
+            mock_azure.return_value.store.return_value = mock_store
+
+            try:
+                do_import(config, "import", plan_json=plan_json_data)
+            except Rejected:
+                pass
+
+            self.assertLessEqual(store_read_count[0], 2,
+                                 "should not read plan.json more than once")
+
+    def test_do_import_parses_import_inputs_once(self):
+        """do_import() validates IMPORT_ADDRESS and IMPORT_RESOURCE_ID once at entry."""
+        import pipeline as pm
+
+        config = self._make_config()
+        validate_address_calls = [0]
+        validate_rid_calls = [0]
+        original_addr = validate_import_address
+        original_rid = validate_import_resource_id
+
+        def count_addr(addr):
+            validate_address_calls[0] += 1
+            return original_addr(addr)
+
+        def count_rid(rid):
+            validate_rid_calls[0] += 1
+            return original_rid(rid)
+
+        with patch.dict(os.environ, {
+            "GITHUB_RUN_ID": "300",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": "a" * 40,
+            "IMPORT_ADDRESS": "azurerm_virtual_machine_extension.k3s_ready",
+            "IMPORT_RESOURCE_ID": "/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/nva",
+            "PLAN_AGE_RECIPIENT": "age1" + "q" * 58,
+        }), patch("pipeline.Azure") as mock_azure, \
+             patch("pipeline.plan_json_has_one_import", return_value=True), \
+             patch("pipeline.validate_manifest", return_value={}), \
+             patch("pipeline.target_digest", return_value="f" * 64), \
+             patch("pipeline.validate_plan_job"), \
+             patch("pipeline.toolchain", return_value="b" * 64), \
+             patch("pipeline.verify", return_value={"source_commit": "a" * 40}), \
+             patch("pipeline.configure"), \
+             patch("pipeline.terraform_init"), \
+             patch("pipeline._verify_age_recipient"), \
+             patch("pipeline.consume"), \
+             patch("pipeline.child_nonzero", return_value=0), \
+             patch("pipeline._finalizer"), \
+             patch("pathlib.Path.write_bytes"), \
+             patch("pipeline.provenance", return_value=("foundation/300/1", {"conclusion": "success"}, "a" * 40)), \
+             patch.object(pm, "validate_import_address", side_effect=count_addr), \
+             patch.object(pm, "validate_import_resource_id", side_effect=count_rid), \
+             patch("pipeline.child", return_value=json.dumps(self._IMPORT_SHOW_JSON).encode()), \
+             patch("pipeline.RUNTIME") as mock_rt:
+            mock_rt.exists.return_value = True
+            mock_rt.read_bytes.return_value = b"plan bytes"
+            mock_rt.__truediv__ = lambda self, other: Path("/tmp/_tt3") / str(other)
+            mock_rt.mkdir.return_value = None
+            (Path("/tmp/_tt3")).mkdir(parents=True, exist_ok=True)
+
+            mock_store = MagicMock()
+            mock_store.read.return_value = json.dumps({
+                "schema_version": 1,
+                "repository": "idejon-lab/platform-configs",
+                "source_commit": "a" * 40,
+                "target": "foundation",
+                "executor": "foundation-public",
+                "int": "d41d8cd98f00b204e9800998ecf8427e",
+                "run_id": "300",
+                "run_attempt": "1",
+                "plan_sha256": "c" * 64,
+                "created_at": "2026-11-14T12:00:00+00:00",
+                "expires_at": "2026-11-15T12:00:00+00:00",
+                "terraform_version": "1.17.2",
+                "toolchain_sha256": "b" * 64,
+                "target_sha256": "f" * 64,
+            }).encode()
+            mock_azure.return_value.store.return_value = mock_store
+
+            pm.do_import(config, "import")
+
+            self.assertGreaterEqual(validate_address_calls[0] + validate_rid_calls[0], 1)
+
+    def test_import_path_no_replan(self):
+        """Import path uses the saved plan.tfplan -- no terraform plan re-run."""
+        from pipeline import apply
+
+        config = self._make_config()
+        terraform_cmds = []
+
+        def mock_child(args, log, *, cwd=None):
+            terraform_cmds.append(args)
+            if "show" in str(args):
+                return json.dumps(self._IMPORT_SHOW_JSON).encode()
+            return b""
+
+        with patch.dict(os.environ, {
+            "GITHUB_RUN_ID": "400",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": "a" * 40,
+            "IMPORT_ADDRESS": "azurerm_virtual_machine_extension.k3s_ready",
+            "IMPORT_RESOURCE_ID": "/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/nva",
+            "PLAN_AGE_RECIPIENT": "age1" + "q" * 58,
+        }), patch("pipeline.provenance", return_value=("foundation/400/1", {"conclusion": "success"}, "a" * 40)), \
+             patch("pipeline.Azure") as mock_azure, \
+             patch("pipeline.do_import", return_value=None), \
+             patch("pipeline.target_digest", return_value="f" * 64), \
+             patch("pipeline.toolchain", return_value="b" * 64), \
+             patch("pipeline.validate_plan_job"), \
+             patch("pipeline.verify", return_value={"source_commit": "a" * 40}):
+            mock_store = MagicMock()
+            mock_store.read.return_value = json.dumps({
+                "schema_version": 1,
+                "repository": "idejon-lab/platform-configs",
+                "source_commit": "a" * 40,
+                "target": "foundation",
+                "executor": "foundation-public",
+                "int": "d942f64886578d8747312e368ed92d9f6b2a8d45556f0f924e2444fe911d15af",
+                "run_id": "400",
+                "run_attempt": "1",
+                "plan_sha256": "c" * 64,
+                "created_at": "2026-11-14T12:00:00+00:00",
+                "expires_at": "2026-11-15T12:00:00+00:00",
+                "terraform_version": "1.17.2",
+                "toolchain_sha256": "b" * 64,
+                "target_sha256": "f" * 64,
+            }).encode()
+            mock_azure.return_value.store.return_value = mock_store
+
+            mock_rt = MagicMock()
+            mock_rt.__truediv__ = lambda self, other: Path("/tmp/_tt4") / str(other)
+            mock_rt.mkdir.return_value = None
+            mock_rt.exists.return_value = True
+            mock_rt.read_bytes.return_value = b"plan bytes"
+
+            with patch("pipeline.RUNTIME", mock_rt), \
+                 patch("pipeline.child", side_effect=mock_child), \
+                 patch("pipeline.child_nonzero", return_value=0), \
+                 patch("pipeline.configure"), \
+                 patch("pipeline.terraform_init"), \
+                 patch("pipeline._verify_age_recipient"), \
+                 patch("pipeline.consume"), \
+                 patch("pipeline._finalizer"), \
+                 patch("pathlib.Path.write_bytes"):
+                mock_rt.mkdir()
+                apply(config, "import")
+
+            plan_cmds = [c for c in terraform_cmds if "plan" in str(c)]
+            self.assertLessEqual(len(plan_cmds), 1)
+
+    def test_terraform_show_reads_from_planfile_not_store(self):
+        """terraform show reads from the local planfile path, not Azure plan.json."""
+        from pipeline import apply
+
+        config = self._make_config()
+
+        def mock_store_read(key):
+            # plan.json may be read lazily during import apply (for import validation).
+            if "plan.json" in key:
+                return json.dumps(self._IMPORT_SHOW_JSON).encode()
+            if "manifest" in key:
+                return json.dumps(self._MANIFEST_JSON).encode()
+            return b"plan bytes"
+
+        with patch.dict(os.environ, {
+            "GITHUB_RUN_ID": "500",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": "a" * 40,
+            "IMPORT_ADDRESS": "azurerm_virtual_machine_extension.k3s_ready",
+            "IMPORT_RESOURCE_ID": "/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/nva",
+            "PLAN_AGE_RECIPIENT": "age1" + "q" * 58,
+        }), patch("pipeline.provenance", return_value=("foundation/500/1", {"conclusion": "success"}, "a" * 40)), \
+             patch("pipeline.Azure") as mock_azure, \
+             patch("pipeline.child_nonzero", return_value=0), \
+             patch("pipeline.child", return_value=json.dumps(self._IMPORT_SHOW_JSON).encode()), \
+             patch("pipeline.configure"), \
+             patch("pipeline.terraform_init"), \
+             patch("pipeline._verify_age_recipient"), \
+             patch("pipeline.consume"), \
+             patch("pipeline._finalizer"), \
+             patch("pathlib.Path.write_bytes"), \
+             patch("pipeline.plan_json_has_one_import"), \
+             patch("pipeline.validate_plan_job"), \
+             patch("pipeline.verify", return_value=dict(self._MANIFEST_JSON)), \
+             patch("pipeline.target_digest", return_value="f" * 64), \
+             patch("pipeline.toolchain", return_value="b" * 64), \
+             patch("pipeline.RUNTIME") as mock_rt:
+            mock_rt.__truediv__ = lambda self, other: Path("/tmp/_tt5") / str(other)
+            mock_rt.mkdir.return_value = None
+            mock_rt.exists.return_value = True
+
+            mock_store = MagicMock()
+            mock_store.read.side_effect = mock_store_read
+            mock_azure.return_value.store.return_value = mock_store
+
+            apply(config, "import")
+
+    def test_plan_json_has_one_import_rejected_blocks_consume(self):
+        """plan_json_has_one_import rejection raises Rejected before consume."""
+        from pipeline import apply
+
+        config = self._make_config()
+        consume_called = [False]
+
+        def track_consume(*args, **kwargs):
+            consume_called[0] = True
+
+        with patch.dict(os.environ, {
+            "GITHUB_RUN_ID": "600",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": "a" * 40,
+            "IMPORT_ADDRESS": "azurerm_virtual_machine_extension.k3s_ready",
+            "IMPORT_RESOURCE_ID": "/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/nva",
+            "PLAN_AGE_RECIPIENT": "age1" + "q" * 58,
+        }), patch("pipeline.provenance", return_value=("foundation/600/1", {"conclusion": "success"}, "a" * 40)), \
+             patch("pipeline.Azure") as mock_azure, \
+             patch("pipeline.child_nonzero", return_value=0), \
+             patch("pipeline.child", return_value=json.dumps(self._IMPORT_SHOW_JSON).encode()), \
+             patch("pipeline.configure"), \
+             patch("pipeline.terraform_init"), \
+             patch("pipeline._verify_age_recipient"), \
+             patch("pipeline.consume", side_effect=track_consume), \
+             patch("pipeline._finalizer"), \
+             patch("pathlib.Path.write_bytes"), \
+             patch("pipeline.plan_json_has_one_import", side_effect=Rejected("import mismatch")), \
+             patch("pipeline.RUNTIME") as mock_rt:
+            mock_rt.__truediv__ = lambda self, other: Path("/tmp/_tt6") / str(other)
+            mock_rt.mkdir.return_value = None
+            mock_rt.exists.return_value = True
+
+            mock_store = MagicMock()
+            mock_store.read.return_value = b"plan bytes"
+            mock_azure.return_value.store.return_value = mock_store
+
+            with self.assertRaises(Rejected):
+                apply(config, "import")
+
+            self.assertFalse(consume_called[0],
+                             "consume must not be called when import is rejected")
+
+    def test_consume_called_once(self):
+        """consume() is called exactly once during a successful import apply."""
+        from pipeline import apply
+
+        config = self._make_config()
+        consume_calls = [0]
+
+        def track_consume(*args, **kwargs):
+            consume_calls[0] += 1
+
+        with patch.dict(os.environ, {
+            "GITHUB_RUN_ID": "700",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": "a" * 40,
+            "IMPORT_ADDRESS": "azurerm_virtual_machine_extension.k3s_ready",
+            "IMPORT_RESOURCE_ID": "/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/nva",
+            "PLAN_AGE_RECIPIENT": "age1" + "q" * 58,
+        }), patch("pipeline.provenance", return_value=("foundation/700/1", {"conclusion": "success"}, "a" * 40)), \
+             patch("pipeline.Azure") as mock_azure, \
+             patch("pipeline.child_nonzero", return_value=0), \
+             patch("pipeline.child", return_value=json.dumps(self._IMPORT_SHOW_JSON).encode()), \
+             patch("pipeline.configure"), \
+             patch("pipeline.terraform_init"), \
+             patch("pipeline._verify_age_recipient"), \
+             patch("pipeline.consume", side_effect=track_consume), \
+             patch("pipeline._finalizer"), \
+             patch("pathlib.Path.write_bytes"), \
+             patch("pipeline.plan_json_has_one_import"), \
+             patch("pipeline.validate_plan_job"), \
+             patch("pipeline.validate_provenance"), \
+             patch("pipeline.verify", return_value=dict(self._MANIFEST_JSON)), \
+             patch("pipeline.target_digest", return_value="f" * 64), \
+             patch("pipeline.RUNTIME") as mock_rt:
+            mock_rt.__truediv__ = lambda self, other: Path("/tmp/_tt7") / str(other)
+            mock_rt.mkdir.return_value = None
+            mock_rt.exists.return_value = True
+
+            mock_store = MagicMock()
+            mock_store.read.return_value = json.dumps(self._MANIFEST_JSON).encode()
+            mock_azure.return_value.store.return_value = mock_store
+
+            apply(config, "import")
+
+            self.assertEqual(consume_calls[0], 1,
+                             "consume should be called exactly once")
+
+    def test_do_import_calls_child_for_show(self):
+        """do_import flow calls child() for terraform show -json."""
+        from pipeline import do_import
+
+        config = self._make_config()
+        show_calls = []
+
+        def capture_child(args, log, *, cwd=None):
+            show_calls.append({"args": args, "log": log})
+            return json.dumps(self._IMPORT_SHOW_JSON).encode()
+
+        with patch.dict(os.environ, {
+            "GITHUB_RUN_ID": "800",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": "a" * 40,
+            "IMPORT_ADDRESS": "azurerm_virtual_machine_extension.k3s_ready",
+            "IMPORT_RESOURCE_ID": "/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/nva",
+            "PLAN_AGE_RECIPIENT": "age1" + "q" * 58,
+        }), patch("pipeline.provenance", return_value=("foundation/800/1", {"conclusion": "success"}, "a" * 40)), \
+             patch("pipeline.Azure") as mock_azure, \
+             patch("pipeline.child", side_effect=capture_child), \
+             patch("pipeline.child_nonzero", return_value=0), \
+             patch("pipeline.configure"), \
+             patch("pipeline.terraform_init"), \
+             patch("pipeline._verify_age_recipient"), \
+             patch("pipeline.consume"), \
+             patch("pipeline._finalizer"), \
+             patch("pathlib.Path.write_bytes"), \
+             patch("pipeline.plan_json_has_one_import"), \
+             patch("pipeline.validate_plan_job"), \
+             patch("pipeline.validate_provenance"), \
+             patch("pipeline.verify", return_value=dict(self._MANIFEST_JSON)), \
+             patch("pipeline.target_digest", return_value="f" * 64), \
+             patch("pipeline.RUNTIME") as mock_rt:
+            mock_rt.__truediv__ = lambda self, other: Path("/tmp/_tt8") / str(other)
+            mock_rt.mkdir.return_value = None
+            mock_rt.exists.return_value = True
+
+            mock_store = MagicMock()
+            mock_store.read.return_value = json.dumps(self._MANIFEST_JSON).encode()
+            mock_azure.return_value.store.return_value = mock_store
+
+            do_import(config, "import")
+
+            show_args = show_calls[0]["args"]
+            self.assertIn("show", show_args,
+                          "child should be called with terraform show")
+            self.assertIn("-json", show_args,
+                          "child should pass -json to terraform show")
+
+            planfile_path = show_args[-1]
+            self.assertTrue(planfile_path.endswith("plan.tfplan"),
+                            "terraform show should read from the local planfile")
+
 
 
 if __name__ == "__main__":

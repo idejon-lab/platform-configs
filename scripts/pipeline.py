@@ -67,6 +67,34 @@ FOUNDATION_PROVIDER = "Microsoft.Compute"
 # _finalizer path and the main() exception-handler path from printing
 # duplicate warnings when the recipient key is absent.
 _apply_diagnostic_uploaded = False
+# Tracks whether the plan-diagnostic transcript has already been uploaded
+# by _finalizer, preventing _diagnostic_on_failure from duplicating it.
+_plan_diagnostic_uploaded = False
+failure_code = None
+stage = "workflow-context"  # module-level default for _finalizer
+
+
+# ── Single-router table (CLI main) ─────────────────────────────────
+# All verbs resolve through this table.  Each entry maps:
+#   - "handler":  function name (string) called from main
+#   - "intent":   how to derive the intent value
+#     "auto"   → look up in DESTROY_PLAN_MAPPING by operation name
+#     "env"    → use PLAN_INTENT env var (falls back to destroy-plan mapping)
+#     "import" → fixed to "import"
+#   - "is_plan":  True when the operation should be named "foundation-plan"
+#                 for environment policy; False → "foundation-apply"
+_ROUTES = {
+    "verify-plan":     {"handler": "_handle_verify",  "intent": "auto",  "is_plan": True},
+    "verify-apply":    {"handler": "_handle_verify",  "intent": "auto",  "is_plan": False},
+    "smoke":           {"handler": "do_smoke",        "intent": "auto",  "is_plan": True},
+    "plan":            {"handler": "do_plan",         "intent": "plan",   "is_plan": True},
+    "destroy-plan":    {"handler": "do_plan",         "intent": "destroy-plan", "is_plan": True},
+    "import-plan":     {"handler": "do_plan",         "intent": "import", "is_plan": True},
+    "approve":         {"handler": "do_approve",      "intent": "env",    "is_plan": True},
+    "apply":           {"handler": "do_apply",        "intent": "plan",   "is_plan": False},
+    "destroy-apply":   {"handler": "do_apply",        "intent": "destroy-plan", "is_plan": False},
+    "import":          {"handler": "do_apply",        "intent": "import", "is_plan": False},
+}
 
 
 def output(status, summary=None):
@@ -285,131 +313,24 @@ def _cleanup_import_config(config_file):
         config_file.unlink()
 
 
-def do_import(config, intent):
+def do_import(config, intent, *, plan_json=None):
     """Execute the import action using the saved plan.
 
-    1. Reads IMPORT_ADDRESS and IMPORT_RESOURCE_ID from environment.
-    2. Validates both via env (no shell injection).
-    3. Reads the saved plan.tfplan and verifies plan JSON from binary.
-    4. Applies using the same saved plan (no replan).
-    5. Retains encrypted transcript on nonzero exit.
-
-    Note: Config creation is handled at plan-time (plan() invokes
-    _create_import_config with roots/foundation as target).  This
-    apply-side path revalidates from the verified saved binary only.
+    Thin compatibility wrapper that delegates to ``apply()`` with
+    ``intent="import"``.  All import-specific validation runs in the
+    shared ``apply()`` path.
 
     Args:
         config: Bootstrap config dict.
         intent: Intent string (should be "import").
+        plan_json: Pre-parsed plan JSON dict (optional; retained for
+                   backwards compatibility but no longer triggers a separate
+                   store read).
 
     Raises:
         Rejected: On validation or apply failure.
     """
-    import_address = os.environ.get("IMPORT_ADDRESS", "")
-    import_resource_id = os.environ.get("IMPORT_RESOURCE_ID", "")
-
-    # Validate via env (data, no shell injection)
-    addr = validate_import_address(import_address)
-    rid = validate_import_resource_id(import_resource_id)
-
-    log = RUNTIME / "apply.log"
-    azure = Azure(config, "foundation_apply")
-
-    a = config["artifact_storage"]
-    plans_store = azure.store(a["plans_container"])
-    key = run_key(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])
-
-    # Read plan bytes and plan JSON from the verified saved binary.
-    try:
-        plan_bytes = plans_store.read(key + "/plan.tfplan")
-    except (FileNotFoundError, RemoteHTTPFailure, Exception):
-        raise Rejected("backend readback mismatch") from None
-
-    try:
-        raw_json = plans_store.read(key + "/plan.json")
-        plan_json = json.loads(raw_json)
-    except (json.JSONDecodeError, FileNotFoundError, Exception):
-        raise Rejected("invalid plan JSON") from None
-
-    # Revalidate import from verified saved binary (never replan).
-    plan_json_has_one_import(plan_json, addr, importing_id=rid)
-
-    # Validate manifest and intent
-    try:
-        raw_manifest = plans_store.read(key + "/manifest.json")
-    except (FileNotFoundError, RemoteHTTPFailure, Exception):
-        raise Rejected("invalid manifest schema") from None
-    manifest = json.loads(raw_manifest)
-    validate_manifest(manifest)
-
-    if manifest["target_sha256"] != target_digest(config):
-        raise Rejected("bootstrap destination changed since planning")
-    validate_plan_job(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"], manifest["source_commit"])
-
-    # Build receipt (inline, same as apply)
-    now = datetime.now(timezone.utc)
-    receipt = {
-        "schema_version": 1,
-        "manifest": manifest,
-        "approved_at": now.isoformat(),
-        "approval_repository": "idejon-lab/platform-configs",
-        "approval_environment": "foundation-apply",
-        "approval_run_id": os.environ["GITHUB_RUN_ID"],
-        "int": manifest["int"],
-    }
-
-    receipt_manifest = receipt.get("manifest", {})
-    validate_plan_job(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"], receipt_manifest.get("source_commit", ""))
-    toolchain_sha = toolchain()
-    target_sha = target_digest(config)
-    manifest = verify(receipt, plan_bytes, "foundation-public",
-                      run=key.split("/")[0] if "/" in key else "",
-                      trusted_head=manifest["source_commit"],
-                      now=now,
-                      expected_run_id=os.environ["GITHUB_RUN_ID"],
-                      expected_attempt=os.environ["GITHUB_RUN_ATTEMPT"],
-                      toolchain_sha256=toolchain_sha,
-                      target_sha256=target_sha,
-                      expected_path=".github/workflows/foundation.yml",
-                      expected_intent=digest(intent.encode()),
-                      receipt_int=receipt["int"])
-
-    if manifest["source_commit"] != os.environ["GITHUB_SHA"]:
-        raise Rejected("checkout differs from approved source")
-
-    # Configure and init (same as apply, inputs=False)
-    configure(config, "foundation_apply", inputs=False)
-    terraform_init(log)
-
-    # Write plan.tfplan to runtime
-    RUNTIME.mkdir(parents=True, exist_ok=True)
-    planfile = RUNTIME / "plan.tfplan"
-    planfile.write_bytes(plan_bytes)
-
-    # Verify age recipient and consume (same as apply)
-    _verify_age_recipient()
-    consume(azure.store(a["consumption_container"]), receipt,
-            locked_retention_days=azure.locked_days(a["consumption_container"]),
-            now=now)
-
-    # Apply using saved plan, capture nonzero exit — raise on failure.
-    exit_code = child_nonzero(
-        ["terraform", "-chdir=roots/foundation", "apply", "-input=false", "-no-color", str(planfile)],
-        log
-    )
-
-    # Finalizer preserves the transcript regardless of exit code.
-    try:
-        if plans_store is not None:
-            _finalizer(plans_store, key, log, manifest, operation="apply")
-    except Exception:
-        pass
-
-    if exit_code:
-        # Nonzero — raise mapped terraform-apply-failed (not imported success).
-        raise Rejected("import apply failed")
-
-    output("imported", {"import_address": addr, "import_resource_id": rid})
+    apply(config, "import")
 
 
 def setup():
@@ -462,19 +383,23 @@ def _diagnostic_on_failure(operation, intent, stage):
     Skips re-uploading when the _finalizer already produced the transcript
     for apply/destroy-apply operations, avoiding duplicate warnings.
     """
+    global _plan_diagnostic_uploaded
     try:
-        if operation in {"verify-plan", "smoke", "plan", "destroy-plan"}:
+        if operation in {"verify-plan", "smoke", "plan", "destroy-plan", "import-plan"}:
+            if _plan_diagnostic_uploaded:
+                return
             log = RUNTIME / "terraform.log" if operation in {"plan", "destroy-plan"} else None
-            _upload_plan_diagnostic(None, b"", intent, log)
+            _plan_diagnostic_uploaded = True
+            _upload_plan_diagnostic(None, b"", intent, log, failure_code=failure_code, failure_stage=stage)
         elif operation in {"verify-apply", "approve"}:
             log = RUNTIME / "approve.log"
-            _upload_approve_diagnostic(None, digest(intent.encode()), log if log.exists() else None, failure_code=stage)
-        elif operation in {"apply", "destroy-apply"}:
+            _upload_approve_diagnostic(None, digest(intent.encode()), log if log.exists() else None, failure_code=failure_code, failure_stage=stage)
+        elif operation in {"apply", "destroy-apply", "import"}:
             # Skip if _finalizer already uploaded (single-gate dedup).
             if _apply_diagnostic_uploaded:
                 return
             log = RUNTIME / "apply.log"
-            _upload_apply_transcript(None, b"", intent, log, failure_code=stage)
+            _upload_apply_transcript(None, b"", intent, log, failure_code=failure_code, failure_stage=stage)
     except Exception:
         pass
 
@@ -824,6 +749,7 @@ def _upload_plan_diagnostic(manifest, plan_bytes, intent, log, *, failure_code=N
     plan diagnostic is best-effort and created on both success
     and failure.  Metadata fields are omitted when manifest is None.
     """
+    global _plan_diagnostic_uploaded
     cipher = ROOT / "plan-transcript.tar.age"
     _upload_operation_transcript(
         RUNTIME / "plan-diag.tar",
@@ -831,6 +757,7 @@ def _upload_plan_diagnostic(manifest, plan_bytes, intent, log, *, failure_code=N
         manifest, plan_bytes, "plan", intent, log,
         failure_code=failure_code, http_status=http_status, failure_stage=failure_stage,
     )
+    _plan_diagnostic_uploaded = True
 
 
 def _upload_approve_diagnostic(manifest, intent, log=None, *, failure_code=None, http_status=None, failure_stage=None):
@@ -851,19 +778,21 @@ def _upload_approve_diagnostic(manifest, intent, log=None, *, failure_code=None,
 
 
 def _finalizer(store, key, log, manifest, operation="apply"):
-    """Best-effort post-operation archival and diagnostic.
+    """Best-effort post-operation Azure archival.
 
-    Azure archival writes the raw transcript regardless of primary
-    success or failure.  Diagnostic encryption is entirely independent
-    and silently ignored.  The finalizer never masks the primary
-    outcome.
+    Archive writes the raw transcript to Azure regardless of primary
+    success or failure.  Azure diagnostic uploads are handled by
+    main() in its finally block (terminal emission).
+
+    The best-effort age side-channel encrypts the archive to the
+    known cipher path when a valid recipient key is present.
 
     Args:
         store: Azure blob store for archival.
         key: Blob key prefix (e.g. "foundation/123/1").
         log: Path to the operation log file.
         manifest: Verified manifest dict, or None on early failure.
-        operation: "plan" or "apply" – selects cipher/key naming.
+        operation: "plan" or "apply" – selects archive naming.
     """
     if log and log.exists():
         try:
@@ -872,16 +801,12 @@ def _finalizer(store, key, log, manifest, operation="apply"):
             with tarfile.open(archive, "w") as tar:
                 tar.add(log, arcname=operation + ".log")
             store.create(key + "/" + archive_key, archive.read_bytes())
+
+            # Best-effort age side-channel: encrypt archive → cipher.
+            cipher = ROOT / "plan-transcript.tar.age"
+            _try_age_encrypt_and_warn(archive, cipher, operation + "-diagnostic")
         except Exception:
             print("warning: archival failed")
-    if log and log.exists():
-        try:
-            if operation == "apply":
-                _upload_apply_transcript(manifest, b"", "apply", log)
-            else:
-                _upload_plan_diagnostic(manifest, b"", operation, log)
-        except Exception:
-            pass
 
 
 def _display_import_block(parsed):
@@ -931,16 +856,16 @@ def plan(config, intent):
     key = run_key(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])
     manifest = None
     import_config_file = None  # Track for cleanup in finally
+    addr: str | None = None  # Validated from first parse; reused in second block.
+    rid: str | None = None
     try:
         configure(config, "foundation_plan")
         terraform_init(log)
 
         # ── import intent: validate dispatch + create config in roots/foundation ──
         if intent == "import":
-            import_address = os.environ.get("IMPORT_ADDRESS", "")
-            import_resource_id = os.environ.get("IMPORT_RESOURCE_ID", "")
-            addr = validate_import_address(import_address)
-            rid = validate_import_resource_id(import_resource_id)
+            addr = validate_import_address(os.environ.get("IMPORT_ADDRESS", ""))
+            rid = validate_import_resource_id(os.environ.get("IMPORT_RESOURCE_ID", ""))
             # Create exclusive temp .tf.json INSIDE roots/foundation directory.
             import_config_file = _create_import_config(addr, rid, config_dir=ROOT / "roots/foundation")
 
@@ -951,13 +876,7 @@ def plan(config, intent):
 
         # ── import intent: validate the plan JSON BEFORE publish ──
         if intent == "import":
-            import_address = os.environ.get("IMPORT_ADDRESS", "")
-            import_resource_id = os.environ.get("IMPORT_RESOURCE_ID", "")
-            addr = validate_import_address(import_address)
-            rid = validate_import_resource_id(import_resource_id)
-            # plan_json_has_one_import verifies: exactly one import at the
-            # matching address, importing.id matches the validated Azure ID,
-            # no out-of-scope mutations.  Raises Rejected on mismatch.
+            # Reuse validated addr/rid from first parse — no reread or revalidate.
             plan_json_has_one_import(parsed, addr, importing_id=rid)
 
         counts = plan_counts(parsed)
@@ -1089,12 +1008,13 @@ def apply(config, intent):
     a = config["artifact_storage"]
     now = datetime.now(timezone.utc)
     approvals_store = azure.store(a["approvals_container"])
-    plans_store = azure.store(a["plans_container"])
     manifest = None
+    plans_store = None
+    plan_json = None  # Populated lazily for import path only.
     try:
         plans_store = azure.store(a["plans_container"])
     except FileNotFoundError:
-        plans_store = None
+        pass
     try:
         data = plans_store.read(key + "/plan.tfplan")
     except (FileNotFoundError, RemoteHTTPFailure, Exception):
@@ -1140,17 +1060,27 @@ def apply(config, intent):
     if manifest["source_commit"] != os.environ["GITHUB_SHA"]:
         raise Rejected("checkout differs from approved source")
 
-    # Route to import path when the intent is "import" (save-plan import route).
-    if intent == "import":
-        do_import(config, intent)
-        return
-
     log = RUNTIME / "apply.log"
     try:
         configure(config, "foundation_apply", inputs=False)
         terraform_init(log)
         planfile = RUNTIME / "plan.tfplan"
         planfile.write_bytes(data)
+
+        # Import-specific validation: read plan JSON from planfile via
+        # terraform show (child helper), json.loads the raw bytes, then
+        # strict import check.  plan_json is local to this block.
+        if intent == "import":
+            import_address = os.environ.get("IMPORT_ADDRESS", "")
+            import_resource_id = os.environ.get("IMPORT_RESOURCE_ID", "")
+            addr = validate_import_address(import_address)
+            rid = validate_import_resource_id(import_resource_id)
+            raw_plan_json = child(
+                ['terraform', '-chdir=roots/foundation', 'show', '-json', str(planfile)],
+                RUNTIME / 'show.log',
+            )
+            plan_json = json.loads(raw_plan_json)
+            plan_json_has_one_import(plan_json, addr, importing_id=rid)
         # Verify age recipient before mutation (consume).
         _verify_age_recipient()
         # Claim LAST, immediately before applying. Failed applies require fresh plan/approval.
@@ -1162,44 +1092,79 @@ def apply(config, intent):
         )
         if exit_code:
             raise Rejected("terraform apply failed")
-        output("applied")
+
+        if intent == "import":
+            output("imported", {"import_address": addr, "import_resource_id": rid})
+        else:
+            output("applied")
     finally:
         if plans_store is not None:
             _finalizer(plans_store, key, log, manifest, operation="apply")
 
+# ── Individual handler wrappers (consumed by _ROUTES) ───────────────
+
+
+def _handle_verify(config, op_intent):
+    """Shared path for verify-plan and verify-apply."""
+    _upload_prove_diagnostic("prove", op_intent, success=True)
+    output("verified")
+
+
+def do_smoke(config, op_intent):
+    """Run smoke check (uses auto intent from mapping)."""
+    smoke(config)
+    output("backend-smoke-passed")
+
+
+def do_plan(config, op_intent):
+    """Run plan (intent resolved by main, not env)."""
+    plan(config, op_intent)
+
+
+def do_approve(config, op_intent):
+    """Run approval (intent resolved by main, not env)."""
+    approval(config, ".github/workflows/foundation.yml", op_intent)
+
+
+def do_apply(config, op_intent):
+    """Run apply (intent resolved by main, not env)."""
+    apply(config, op_intent)
+
+
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("operation", choices=["verify-plan", "verify-apply", "smoke", "plan", "approve", "apply", "destroy-plan", "destroy-apply", "import", "import-plan"])
-    args = parser.parse_args()
+    global _plan_diagnostic_uploaded, stage, failure_code
+    _plan_diagnostic_uploaded = False
+    _apply_diagnostic_uploaded = False
+    failure_code = None
     stage = "workflow-context"
+    parser = argparse.ArgumentParser()
+    parser.add_argument("operation", choices=list(_ROUTES.keys()))
+    args = parser.parse_args()
     # Fixed allowlist: map CLI operation → intent hash (hashed once in plan).
     # Never accept both modes; intent flows plan → approve (receipt) → verify.
+    route = _ROUTES[args.operation]
     op_intent = DESTROY_PLAN_MAPPING.get(args.operation, "plan")
+    effective_intent = op_intent  # default for finally block
     try:
         trusted_context("idejon-lab/platform-configs")
         setup()
-        name = "foundation-plan" if args.operation in {"verify-plan", "smoke", "plan", "destroy-plan", "import-plan"} else "foundation-apply" if args.operation in {"verify-apply", "apply", "destroy-apply", "import"} else "foundation-approve"
+        name = "foundation-plan" if route["is_plan"] else "foundation-apply"
         stage = "environment-policy"
         verify_environment(name)
         stage = "receipt-validation"
         config = load_config()
-        if args.operation.startswith("verify-"):
-            _upload_prove_diagnostic("prove", op_intent, success=True)
-            output("verified")
-        elif args.operation == "smoke":
-            smoke(config)
-            output("backend-smoke-passed")
-        elif args.operation in {"plan", "destroy-plan", "import-plan"}:
-            intent = os.environ.get("PLAN_INTENT", op_intent)
-            plan(config, intent)
-        elif args.operation == "approve":
-            intent = os.environ.get("PLAN_INTENT", op_intent)
-            approval(config, ".github/workflows/foundation.yml", intent)
+        # Resolve the effective intent for this route.
+        if route["intent"] == "import":
+            effective_intent = "import"
+        elif route["intent"] == "env":
+            effective_intent = os.environ.get("PLAN_INTENT", op_intent)
         else:
-            intent = os.environ.get("PLAN_INTENT", op_intent)
-            apply(config, intent)
+            effective_intent = op_intent
+        # Dispatch via the single routing table.
+        handler = globals()[route["handler"]]
+        handler(config, effective_intent)
     except SmokeFailure as error:
-        _diagnostic_on_failure(args.operation, op_intent, stage)
+        failure_code = error.remote_error_code or "backend-smoke-failed"
         summary = {"stage": error.stage, "cleanup": "failed" if error.cleanup_failed else "ok"}
         if error.http_status is not None:
             summary["http_status"] = error.http_status
@@ -1212,16 +1177,18 @@ def main():
         output("rejected", summary)
         return 1
     except Rejected as error:
-        _diagnostic_on_failure(args.operation, op_intent, stage)
-        output("rejected", {"code": rejection_code(error)})
+        failure_code = rejection_code(error)
+        output("rejected", {"code": failure_code, "stage": stage})
         return 1
     except Exception:
-        _diagnostic_on_failure(args.operation, op_intent, stage)
+        failure_code = "unknown"
         if args.operation == "smoke":
             output("rejected", {"stage": stage})
         else:
-            output("rejected")
+            output("rejected", {"stage": stage})
         return 1
+    finally:
+        _diagnostic_on_failure(args.operation, effective_intent, stage)
     return 0
 
 if __name__ == "__main__":

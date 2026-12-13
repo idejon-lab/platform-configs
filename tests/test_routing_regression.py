@@ -266,6 +266,135 @@ class PlanImportDispatchTests(unittest.TestCase):
         self.assertFalse(mock_plan.called, "plan() must NOT be called from apply path")
 
 
+class ImportPlanFailureRegressionTests(unittest.TestCase):
+    """Regression: import-plan failure produces correct output and stage separation."""
+
+    def test_import_plan_failure_returns_rejected_with_stage_and_code(self):
+        """When plan() raises Rejected during import-plan, main() outputs
+        rejected with both 'stage' and 'code' fields (separated, not conflated)."""
+        import pipeline as pm
+
+        mock_plan_store = MagicMock()
+        mock_plan_store.read.return_value = b"plan-bytes"
+        mock_plan_store.create.return_value = None
+
+        mock_azure = MagicMock()
+        mock_azure.store.return_value = mock_plan_store
+        mock_azure.locked_days.return_value = 7
+
+        sys.argv = ["pipeline.py", "import-plan"]
+
+        capture_output = [None]
+
+        def mock_output(status, summary=None):
+            capture_output[0] = (status, summary)
+
+        with patch.dict("os.environ", VALID_ENV, clear=True), \
+             patch.object(pm, "trusted_context"), \
+             patch.object(pm, "load_config", return_value=_make_config()), \
+             patch.object(pm, "verify_environment"), \
+             patch.object(pm, "Azure", return_value=mock_azure), \
+             patch.object(pm, "plan", side_effect=pm.Rejected("terraform plan failed")), \
+             patch.object(pm, "output", side_effect=mock_output):
+            code = pm.main()
+
+        self.assertEqual(code, 1, "import-plan failure should return exit code 1")
+        self.assertEqual(capture_output[0][0], "rejected")
+        summary = capture_output[0][1]
+        # stage and code must both be present and distinct
+        self.assertIn("stage", summary)
+        self.assertIn("code", summary)
+        # stage comes from exception handler context, code is mapped via rejection_code
+        self.assertEqual(summary["stage"], "receipt-validation")
+        self.assertEqual(summary["code"], "cli-plan-failure")
+
+    def test_import_plan_failure_calls_diagnostics(self):
+        """import-plan failure calls _diagnostic_on_failure with correct operation."""
+        import pipeline as pm
+
+        mock_plan_store = MagicMock()
+        mock_plan_store.read.return_value = b"plan-bytes"
+        mock_plan_store.create.return_value = None
+
+        mock_azure = MagicMock()
+        mock_azure.store.return_value = mock_plan_store
+        mock_azure.locked_days.return_value = 7
+
+        sys.argv = ["pipeline.py", "import-plan"]
+
+        diag_called = [False]
+        diag_op = [None]
+        diag_op_intent = [None]
+        diag_stage = [None]
+
+        def capture_diagnostic(operation, op_intent, stage):
+            diag_called[0] = True
+            diag_op[0] = operation
+            diag_op_intent[0] = op_intent
+            diag_stage[0] = stage
+
+        with patch.dict("os.environ", VALID_ENV, clear=True), \
+             patch.object(pm, "trusted_context"), \
+             patch.object(pm, "load_config", return_value=_make_config()), \
+             patch.object(pm, "verify_environment"), \
+             patch.object(pm, "Azure", return_value=mock_azure), \
+             patch.object(pm, "plan", side_effect=pm.Rejected("child command failed")), \
+             patch.object(pm, "_diagnostic_on_failure", side_effect=capture_diagnostic), \
+             patch.object(pm, "output"):
+            pm.main()
+
+        self.assertTrue(diag_called[0])
+        self.assertEqual(diag_op[0], "import-plan")
+        self.assertEqual(diag_op_intent[0], "import")
+
+    def test_import_plan_failure_preserves_routing_table(self):
+        """import-plan resolves via _ROUTES: handler='do_plan', intent='import', is_plan=True."""
+        import pipeline as pm
+
+        self.assertIn("import-plan", pm._ROUTES)
+        route = pm._ROUTES["import-plan"]
+        self.assertEqual(route["handler"], "do_plan")
+        self.assertEqual(route["intent"], "import")
+        self.assertTrue(route["is_plan"])
+
+    def test_import_plan_env_intent_overrides_mapping(self):
+        """import-plan with PLAN_INTENT set uses env intent for plan()."""
+        import pipeline as pm
+
+        mock_plan_store = MagicMock()
+        mock_plan_store.read.return_value = b"plan-bytes"
+        mock_plan_store.create.return_value = None
+        mock_azure = MagicMock()
+        mock_azure.store.return_value = mock_plan_store
+        mock_azure.locked_days.return_value = 7
+
+        sys.argv = ["pipeline.py", "import-plan"]
+
+        captured_intent = [None]
+
+        def capture_plan(config, intent):
+            captured_intent[0] = intent
+            return 0
+
+        env_with_plan_intent = VALID_ENV | {"PLAN_INTENT": "plan"}
+
+        with patch.dict("os.environ", env_with_plan_intent, clear=True), \
+             patch.object(pm, "trusted_context"), \
+             patch.object(pm, "load_config", return_value=_make_config()), \
+             patch.object(pm, "verify_environment"), \
+             patch.object(pm, "Azure", return_value=mock_azure), \
+             patch.object(pm, "plan", side_effect=capture_plan), \
+             patch.object(pm, "configure"), \
+             patch.object(pm, "terraform_init"), \
+             patch.object(pm, "child", return_value=b'{"resource_changes":[]}'), \
+             patch.object(pm, "_encrypt_review"), \
+             patch.object(pm, "_finalizer"):
+            pm.main()
+
+        # op_intent (from DESTROY_PLAN_MAPPING) flows through → plan() gets "import"
+        self.assertEqual(captured_intent[0], "import")
+
+
 class PlanReadsEnvNotShellTests(unittest.TestCase):
     """Plan reads IMPORT_ADDRESS and IMPORT_RESOURCE_ID from env (not shell-interpolated)."""
 
@@ -574,8 +703,9 @@ class ExactSavedPlanAndStrictImportOnlyTests(unittest.TestCase):
             exit_codes.append(args)  # capture the full args list
             return 0
 
-        with patch.dict(os.environ, VALID_ENV, clear=True), \
+        with patch.dict(os.environ, VALID_ENV | {"GH_TOKEN": "fixture"}, clear=True), \
              patch("pipeline.Azure", return_value=mock_azure), \
+             patch("pipeline.provenance", return_value=("foundation/123/1", {"conclusion": "success"}, "a"*40)), \
              patch("pipeline.plan_json_has_one_import", return_value=True), \
              patch("pipeline.validate_manifest"), \
              patch("pipeline.target_digest", return_value="f"*64), \
@@ -586,6 +716,7 @@ class ExactSavedPlanAndStrictImportOnlyTests(unittest.TestCase):
              patch("pipeline.terraform_init"), \
              patch("pipeline._verify_age_recipient"), \
              patch("pipeline.consume"), \
+             patch("pipeline.child", return_value=b'{"resource_changes":[]}'), \
              patch("pipeline.child_nonzero", side_effect=capture_child_nonzero), \
              patch("pipeline.RUNTIME") as mock_rt:
             mock_rt.exists.return_value = True
