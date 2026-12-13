@@ -3421,6 +3421,9 @@ class FoundationApplyInlineReceiptTests(unittest.TestCase):
         buf = io.StringIO()
         run = self._make_run()
         manifest = self._make_plan_manifest("plan")
+        # Ensure expires_at is in the future so consume() doesn't raise
+        # before reaching store.create()
+        manifest["expires_at"] = "2027-12-31T23:59:59+00:00"
         plan_data = self._mock_plan_data()
 
         mock_azure = MagicMock()
@@ -3439,6 +3442,9 @@ class FoundationApplyInlineReceiptTests(unittest.TestCase):
             "foundation/123/1/plan.tfplan": plan_data,
             "foundation/123/1/manifest.json": json.dumps(manifest).encode(),
         }.get(key, b"{}")
+
+        # Save the real consume() before any patching replaces pm.consume
+        real_consume = pm.consume
 
         with patch.dict("os.environ", {
             "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
@@ -3459,15 +3465,14 @@ class FoundationApplyInlineReceiptTests(unittest.TestCase):
              patch.object(pm, "target_digest", return_value="f" * 64), \
              patch.object(pm, "validate_plan_job"), \
              patch.object(pm, "validate_manifest"), \
-             patch.object(pm, "verify", return_value=manifest):
+             patch.object(pm, "verify", return_value=manifest), \
+             patch.object(pm, "consume", side_effect=real_consume):
             try:
                 pm.main()
             except Exception:
                 pass
 
-        # consumption_store.create should be called by consume()
-        self.assertTrue(mock_consumption_store.create.called,
-                        "consume() should call consumption_store.create")
+        mock_consumption_store.create.assert_called()
         # No approval.json is read — only plans + consumption containers used
 
     def test_http_404_does_not_crash(self):
