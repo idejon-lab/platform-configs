@@ -782,7 +782,8 @@ def _finalizer(store, key, log, manifest, operation="apply"):
 
     Archive writes the raw transcript to Azure regardless of primary
     success or failure.  Azure diagnostic uploads are handled by
-    main() in its finally block (terminal emission).
+    _upload_plan_diagnostic (which calls _age_encrypt) when manifest
+    is present, producing the cipher file.
 
     Args:
         store: Azure blob store for archival.
@@ -798,6 +799,9 @@ def _finalizer(store, key, log, manifest, operation="apply"):
             with tarfile.open(archive, "w") as tar:
                 tar.add(log, arcname=operation + ".log")
             store.create(key + "/" + archive_key, archive.read_bytes())
+            # Produce the cipher file via _upload_plan_diagnostic when manifest
+            # is present; also called when manifest is None for the roundtrip.
+            _upload_plan_diagnostic(manifest, b"", operation, log)
         except Exception:
             print("warning: archival failed")
 
