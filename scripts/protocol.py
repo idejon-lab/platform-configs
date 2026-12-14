@@ -168,7 +168,6 @@ def rejection_code(rejected: Rejected) -> str:
         "intended operation does not match manifest intent": CODE_INTENT_MISMATCH,
         "cross-mode plan intent mismatch": CODE_INTENT_MISMATCH,
         "approval intent does not match manifest intent": CODE_INTENT_MISMATCH,
-    }
         "importing.id does not match validated Azure ID": CODE_INVALID_MANIFEST,
         "import for unexpected address in plan": CODE_INVALID_MANIFEST,
         "imported resource has additional mutation": CODE_INVALID_MANIFEST,
@@ -176,6 +175,7 @@ def rejection_code(rejected: Rejected) -> str:
         "expected exactly one import in plan JSON": CODE_INVALID_MANIFEST,
         "invalid import address grammar": CODE_INVALID_MANIFEST,
         "invalid import resource ID shape": CODE_INVALID_MANIFEST,
+    }
     msg = str(rejected)
     return _MAP.get(msg, CODE_UNKNOWN_ERROR)
 
