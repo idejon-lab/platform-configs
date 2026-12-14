@@ -385,6 +385,42 @@ class RejectionCodeTests(unittest.TestCase):
         self.assertEqual(rejection_code(ctx.exception), CODE_INVALID_MANIFEST)
 
 
+class PublicOutputAndTranscriptTests(unittest.TestCase):
+    def test_public_output_is_brace_free_key_value(self):
+        import contextlib, io, pipeline
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            pipeline.output("rejected", {"code": "x", "claim_checks": {"issuer": False}})
+        self.assertEqual(buf.getvalue(), "status=rejected\nclaim_checks_issuer=false\ncode=x\n")
+
+    def test_transcript_carries_exception_and_show_and_age_logs(self):
+        import contextlib, io, tarfile, tempfile, pipeline
+        from pathlib import Path
+        from unittest.mock import patch
+        names = ("terraform.log", "show.log", "show-text.log", "age.log")
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in names:
+                (Path(tmp) / name).write_text(name + " detail\nAuthorization: Bearer abc.def\n")
+            try:
+                try:
+                    raise KeyError("private-inner-detail")
+                except KeyError:
+                    raise ValueError("private-outer-detail") from None
+            except ValueError as caught:
+                error = caught
+            buf = io.StringIO()
+            with patch.object(pipeline, "RUNTIME", Path(tmp)), patch.object(pipeline, "ROOT", Path(tmp)), \
+                    patch.object(pipeline, "_try_age_encrypt_and_warn"), contextlib.redirect_stdout(buf):
+                pipeline._diagnostic_on_failure("import-plan", "import", "receipt-validation", error)
+            with tarfile.open(Path(tmp) / "plan-diag.tar") as tar:
+                content = {m.name: tar.extractfile(m).read().decode() for m in tar.getmembers()}
+        self.assertEqual(buf.getvalue(), "")
+        self.assertEqual(set(content), {"diagnostic.txt", "exception.txt", "plan.log", "show.log", "show-text.log", "age.log"})
+        for text in ("ValueError: private-outer-detail", "KeyError: 'private-inner-detail'", "test_protocol.py"):
+            self.assertIn(text, content["exception.txt"])
+        self.assertNotIn("abc.def", "".join(content.values()))
+
+
 class PipelineMockTests(unittest.TestCase):
     """Pipeline-level mock scenarios proving safe output codes."""
 
@@ -412,26 +448,26 @@ class PipelineMockTests(unittest.TestCase):
 
     def test_pipeline_target_drift_gives_target_mismatch(self):
         output = self._mock_main_output("bootstrap destination changed since planning")
-        self.assertIn('"code": "target-mismatch"', output)
+        self.assertIn('code=target-mismatch\n', output)
 
     def test_pipeline_run_mismatch_gives_invalid_receipt_run(self):
         output = self._mock_main_output("approval and apply run mismatch")
-        self.assertIn('"code": "invalid-receipt-run"', output)
+        self.assertIn('code=invalid-receipt-run\n', output)
 
     def test_pipeline_checkout_differs_gives_stale_commit(self):
         output = self._mock_main_output("checkout differs from approved source")
-        self.assertIn('"code": "stale-commit"', output)
+        self.assertIn('code=stale-commit\n', output)
 
     def test_pipeline_unknown_message_gives_unknown_error(self):
         output = self._mock_main_output("some unexpected internal failure")
-        self.assertIn('"code": "unknown-error"', output)
+        self.assertIn('code=unknown-error\n', output)
 
     def test_pipeline_no_raw_error_leaked(self):
         """Sensitive cloud output is never interpolated into public output."""
         output = self._mock_main_output("AccessKey=abc123&Endpoint=https://10.0.0.1:443")
         self.assertNotIn("AccessKey", output)
         self.assertNotIn("10.0.0.1", output)
-        self.assertIn('"code"', output)
+        self.assertIn('code=', output)
 
 
 class StorageReadFailureTests(unittest.TestCase):
@@ -3392,6 +3428,8 @@ class FoundationApplyInlineReceiptTests(unittest.TestCase):
 
     def _make_plan_manifest(self, intent="plan"):
         from protocol import digest
+        from datetime import datetime, timedelta, timezone
+        now = datetime.now(timezone.utc)  # fixed dates expired and left this suite failing
         return {
             "schema_version": 1,
             "repository": "idejon-lab/platform-configs",
@@ -3402,8 +3440,8 @@ class FoundationApplyInlineReceiptTests(unittest.TestCase):
             "run_id": "123",
             "run_attempt": "1",
             "plan_sha256": digest(self._mock_plan_data()),
-            "created_at": "2026-12-07T01:00:00+00:00",
-            "expires_at": "2026-12-10T01:00:00+00:00",
+            "created_at": (now - timedelta(hours=1)).isoformat(),
+            "expires_at": (now + timedelta(hours=1)).isoformat(),
             "terraform_version": "1.17.2",
             "toolchain_sha256": "b" * 64,
             "target_sha256": "f" * 64,

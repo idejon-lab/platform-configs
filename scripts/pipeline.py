@@ -4,6 +4,7 @@
 """Trusted manual workflow entry points. Detailed process output is Azure-only."""
 import argparse
 from datetime import datetime, timezone
+import io
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import re
 import subprocess
 import sys
 import tarfile
+import traceback
 import uuid
 from enrollment_contract import validate_enrollment
 from protocol import Rejected, approve, canonical, consume, digest, plan_counts, run_key, validate_manifest, validate_provenance, validate_provenance_same_run, validate_plan_job_output, verify, rejection_code, FOUNDATION_TTL, CODE_REMOTE_FAILURE, CODE_INTENT_MISMATCH, CODE_TF_APPLY_FAILED
@@ -62,18 +64,34 @@ IMPORT_PROVIDERS = frozenset({
 FOUNDATION_PROVIDER = "Microsoft.Compute"
 
 
-# Tracks whether _upload_operation_transcript has already produced the
-# apply-diagnostic warning during the current run. Prevents the
-# _finalizer path and the main() exception-handler path from printing
-# duplicate warnings when the recipient key is absent.
-_apply_diagnostic_uploaded = False
+# The finalizer and main()'s failure handler can both write a transcript; warn once.
+_warned = set()
 
 
 def output(status, summary=None):
     # Public output is a fixed allowlist; never interpolate an exception or child output.
+    # key=value only: GitHub masks braces because multi-line JSON secrets contain them.
     print("status=" + status)
-    if summary is not None:
-        print(json.dumps(summary, sort_keys=True))
+    for key, value in sorted((summary or {}).items()):
+        items = [(f"{key}_{k}", v) for k, v in sorted(value.items())] if isinstance(value, dict) else [(key, value)]
+        for name, item in items:
+            print(f"{name}={str(item).lower() if isinstance(item, bool) else item}")
+
+
+def _warn_once(message):
+    if message not in _warned:
+        _warned.add(message)
+        print("warning: " + message)
+
+
+def _exception_detail(error):
+    """Type, message and traceback of an exception and its causes, for encrypted transcripts only."""
+    parts = []
+    while error is not None:
+        parts.append("".join(traceback.format_tb(error.__traceback__))
+                     + "".join(traceback.format_exception_only(type(error), error)))
+        error = error.__cause__ or error.__context__
+    return "\ncaused by:\n".join(parts)
 
 def plan_counts(plan_json):
     """Count resource change actions from plan JSON.
@@ -409,7 +427,7 @@ def do_import(config, intent):
         # Nonzero — raise mapped terraform-apply-failed (not imported success).
         raise Rejected("import apply failed")
 
-    output("imported", {"import_address": addr, "import_resource_id": rid})
+    output("imported", {"import_address": addr})
 
 
 def setup():
@@ -442,7 +460,6 @@ def _upload_prove_diagnostic(phase, intent, success=True, failure_code=None, htt
         if http_status is not None:
             lines.append("http_status: " + str(http_status))
         lines.append("---")
-        import io
         header_info = tarfile.TarInfo(name="diagnostic.txt")
         header_info.size = len("\n".join(lines).encode())
         with tarfile.open(archive, "w") as tar:
@@ -452,29 +469,22 @@ def _upload_prove_diagnostic(phase, intent, success=True, failure_code=None, htt
         _warn_unavailable("prove-diagnostic")
 
 
-def _diagnostic_on_failure(operation, intent, stage):
-    """Best-effort diagnostic upload on failure.
-
-    Selects the phase-appropriate transcript uploader based on the operation.
-    Captures failure stage/code from any Rejected exception context.
-    This is called from exception handlers to capture troubleshooting detail
-    for failures that occur before the phase's normal diagnostic path.
-    Skips re-uploading when the _finalizer already produced the transcript
-    for apply/destroy-apply operations, avoiding duplicate warnings.
-    """
+def _diagnostic_on_failure(operation, intent, stage, error):
+    """Best-effort transcript with the full failure detail. Overwrites the finalizer's copy."""
     try:
-        if operation in {"verify-plan", "smoke", "plan", "destroy-plan"}:
-            log = RUNTIME / "terraform.log" if operation in {"plan", "destroy-plan"} else None
-            _upload_plan_diagnostic(None, b"", intent, log)
-        elif operation in {"verify-apply", "approve"}:
-            log = RUNTIME / "approve.log"
-            _upload_approve_diagnostic(None, digest(intent.encode()), log if log.exists() else None, failure_code=stage)
-        elif operation in {"apply", "destroy-apply"}:
-            # Skip if _finalizer already uploaded (single-gate dedup).
-            if _apply_diagnostic_uploaded:
-                return
-            log = RUNTIME / "apply.log"
-            _upload_apply_transcript(None, b"", intent, log, failure_code=stage)
+        if operation in {"verify-plan", "smoke"}:
+            phase, log = "prove", None
+        elif operation in {"plan", "destroy-plan", "import-plan"}:
+            phase, log = "plan", RUNTIME / "terraform.log"
+        elif operation == "approve":
+            phase, log = "approve", RUNTIME / "approve.log"
+        else:
+            phase, log = "apply", RUNTIME / "apply.log"
+        cipher = ROOT / (phase + "-transcript.tar.age")
+        code = rejection_code(error) if isinstance(error, Rejected) else "unknown-error"
+        _upload_operation_transcript(RUNTIME / (phase + "-diag.tar"), cipher, None, b"", phase, intent, log,
+                                     failure_code=code, failure_stage=stage,
+                                     http_status=getattr(error, "status", None), error=error)
     except Exception:
         pass
 
@@ -686,21 +696,21 @@ def _try_age_encrypt_and_warn(archive_path, cipher_path, name):
     """
     recipient = os.environ.get("PLAN_AGE_RECIPIENT", "")
     if not re.fullmatch(r"age1[a-z0-9]{58}", recipient):
-        print("warning: " + name + " encryption unavailable (no valid recipient key)")
+        _warn_once(name + " encryption unavailable (no valid recipient key)")
         return False
     try:
         if not _age_encrypt(archive_path, recipient, cipher_path=cipher_path):
-            print("warning: " + name + " encryption failed (age returned false)")
+            _warn_once(name + " encryption failed (age returned false)")
             return False
         return True
     except Exception:
-        print("warning: " + name + " encryption failed")
+        _warn_once(name + " encryption failed")
         return False
 
 
 def _warn_unavailable(name):
     """Print a public-safe warning when diagnostic upload is unavailable."""
-    print("warning: " + name + " upload unavailable")
+    _warn_once(name + " upload unavailable")
 
 
 def _sanitize_log(raw):
@@ -731,7 +741,7 @@ def _sanitize_log(raw):
     return sanitized.encode("utf-8", errors="replace")
 
 
-def _upload_operation_transcript(archive, cipher, manifest, plan_bytes, phase, intent, log, *, failure_code=None, http_status=None, failure_stage=None):
+def _upload_operation_transcript(archive, cipher, manifest, plan_bytes, phase, intent, log, *, failure_code=None, http_status=None, failure_stage=None, error=None):
     """Create and age-encrypt an operation diagnostic transcript.
 
     Transcript contains: fixed diagnostic header (with phase, intent, optional
@@ -742,7 +752,6 @@ def _upload_operation_transcript(archive, cipher, manifest, plan_bytes, phase, i
     Logs are sanitized before inclusion to prevent GH_TOKEN, bearer headers,
     or access_token bodies from leaking.
     """
-    global _apply_diagnostic_uploaded
     try:
         lines = [
             "---",
@@ -760,27 +769,22 @@ def _upload_operation_transcript(archive, cipher, manifest, plan_bytes, phase, i
             lines.append("plan_sha256: " + digest(plan_bytes))
             lines.append("source_commit: " + manifest.get("source_commit", ""))
         lines.append("---")
-        header = ("\n".join(lines) + "\n").encode()
-        import io
-        header_info = tarfile.TarInfo(name="diagnostic.txt")
-        header_info.size = len(header)
-        with tarfile.open(archive, "w") as tar:
-            tar.addfile(header_info, io.BytesIO(header))
+        members = [("diagnostic.txt", ("\n".join(lines) + "\n").encode())]
+        if error is not None:
+            members.append(("exception.txt", _sanitize_log(_exception_detail(error))))
+        logs = [(phase + ".log", log)] + [(name, RUNTIME / name) for name in ("show.log", "show-text.log", "age.log")]
+        for name, path in logs:
             # Add sanitized log content — never raw tokens or auth bodies.
-            if log and log.exists():
-                sanitized = _sanitize_log(log.read_bytes())
-                log_info = tarfile.TarInfo(name=phase + ".log")
-                log_info.size = len(sanitized)
-                tar.addfile(log_info, io.BytesIO(sanitized))
+            if path and path.exists():
+                members.append((name, _sanitize_log(path.read_bytes())))
+        with tarfile.open(archive, "w") as tar:
+            for name, content in members:
+                info = tarfile.TarInfo(name=name)
+                info.size = len(content)
+                tar.addfile(info, io.BytesIO(content))
         _try_age_encrypt_and_warn(archive, cipher, phase + "-diagnostic")
-        # Record that this phase's diagnostic has been produced so that
-        # the secondary call from _diagnostic_on_failure can skip it.
-        if phase == "apply":
-            _apply_diagnostic_uploaded = True
     except Exception:
         _warn_unavailable(phase + "-diagnostic")
-        if phase == "apply":
-            _apply_diagnostic_uploaded = True
 
 
 def _encrypt_review(archive, cipher_path):
@@ -1199,7 +1203,7 @@ def main():
             intent = os.environ.get("PLAN_INTENT", op_intent)
             apply(config, intent)
     except SmokeFailure as error:
-        _diagnostic_on_failure(args.operation, op_intent, stage)
+        _diagnostic_on_failure(args.operation, op_intent, stage, error)
         summary = {"stage": error.stage, "cleanup": "failed" if error.cleanup_failed else "ok"}
         if error.http_status is not None:
             summary["http_status"] = error.http_status
@@ -1212,15 +1216,12 @@ def main():
         output("rejected", summary)
         return 1
     except Rejected as error:
-        _diagnostic_on_failure(args.operation, op_intent, stage)
-        output("rejected", {"code": rejection_code(error)})
+        _diagnostic_on_failure(args.operation, op_intent, stage, error)
+        output("rejected", {"code": rejection_code(error), "stage": stage})
         return 1
-    except Exception:
-        _diagnostic_on_failure(args.operation, op_intent, stage)
-        if args.operation == "smoke":
-            output("rejected", {"stage": stage})
-        else:
-            output("rejected")
+    except Exception as error:
+        _diagnostic_on_failure(args.operation, op_intent, stage, error)
+        output("rejected", {"code": "unknown-error", "stage": stage})
         return 1
     return 0
 
