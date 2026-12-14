@@ -59,3 +59,4 @@ References: [GitHub environment protections](https://docs.github.com/en/rest/dep
 ## Import action
 
 The `import` operation adds a new Azure resource to Terraform state using the same-run saved plan. It accepts two text inputs — `IMPORT_ADDRESS` (Terraform resource address) and `IMPORT_RESOURCE_ID` (Azure resource ID shape) — validated via environment variables with no shell injection. The plan JSON proves exactly one matching import with no other resource mutations. Apply uses the saved plan file (no direct `terraform import`, no replan). The encrypted transcript is retained on nonzero exit. MVP scope: VM extensions and Azure VMs. See `docs/import-action-guide.md` for the full operator guide.
+
