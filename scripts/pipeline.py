@@ -430,8 +430,12 @@ def main():
             output("backend-smoke-passed")
     except Exception as caught:
         error = caught
-    if phase != "smoke":
-        write_transcript(phase, intent, stage, error)
+    except BaseException as caught:  # cancel or job timeout: keep the transcript
+        error = caught
+        raise
+    finally:
+        if phase != "smoke":
+            write_transcript(phase, intent, stage, error)
     if error is None:
         return 0
     report_rejection(phase, stage, error)

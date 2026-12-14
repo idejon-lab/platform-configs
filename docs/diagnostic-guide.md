@@ -30,4 +30,4 @@ Lines that look like bearer headers, access tokens or client assertions are
 removed before encryption. A `warning: ...-transcript unavailable` line means no
 transcript was produced (missing or invalid `PLAN_AGE_RECIPIENT`, or `age`
 failed). The raw Terraform log is also stored in the private plans container as
-`foundation/<run>/1/archive-<plan|apply>.tar`, if the identity may write there.
+`foundation/<run>/1/archive-<plan|apply>.tar`, if the identity may write there. The bootstrap lifecycle rule deletes this container's blobs after one day (7-day soft delete), so copy a failed run's log promptly.
