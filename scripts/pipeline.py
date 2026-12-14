@@ -1062,6 +1062,7 @@ def apply(config, intent):
         configure(config, "foundation_apply", inputs=False)
         terraform_init(log)
         planfile = RUNTIME / "plan.tfplan"
+        RUNTIME.mkdir(parents=True, exist_ok=True)
         planfile.write_bytes(data)
 
         # Import-specific validation: read plan JSON from planfile via
