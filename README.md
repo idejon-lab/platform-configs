@@ -8,33 +8,61 @@ The initial `roots/foundation` deployment is designed for GitHub-hosted runners 
 
 Authoring and local protocol tests are available. Deployment is disabled by default. `modules.lock.json` now pins the five foundation modules to their existing annotated `v0.1.0` tags and exact peeled commits; each tag was verified against GitHub and its Terraform module source matches the reviewed plan source. No Azure/GitHub OIDC/backend integration has been proved. Terraform 1.17.2 is explicitly pinned after official distribution checksum verification; provider/root validation and cloud acceptance are separate checks. Do not fabricate or move tags to unblock a run. See `docs/` and `roots/foundation` for infrastructure contracts from the foundation workstream.
 
-## Workflow contract
+## Workflows
 
-1. `checks.yml` runs formatting and Python checks on hosted runners with read-only repository access, no secrets and no OIDC permission. It executes no external module code.
-2. `backend-smoke.yml` is a manual main-only job in `foundation-plan`. It verifies live GitHub environment rules, exchanges GitHub OIDC directly with Entra, then creates, reads, leases, releases and removes an isolated probe in the bootstrap state container. It never touches the real Terraform state key.
-3. `foundation.yml` is the unified workflow entry point with five `workflow_dispatch` choices: `plan`, `apply`, `import`, `destroy-plan`, `destroy-apply`. All four operations run the same plan job (intent derived from the `PLAN_INTENT` env var) and the `prove` job runs before both `plan` and `approve`. Plan and destroy-plan jobs run in the `foundation-plan` environment with no human gate and produce an age-encrypted `plan-review` artifact. Apply, import, and destroy-apply require two human gates: the `foundation-approve` receipt writer (with Jon's approval) then `foundation-apply`. Both apply variants use the same saved Terraform plan file with `terraform apply` (never `-destroy` or a replan). Import uses the same saved plan with an `import` intent; the plan JSON proves exactly one import for the target address with no other mutations. The workflow topology is: `prove` → `plan` (runs for all five operations, producing encrypted plan-review and plan-diagnostic artifacts) and `prove` → `approve` (gated on apply/destroy-apply only, requires both `prove` AND `plan` to succeed before the operator reviews) → `apply` (needs only `[approve]` with `if: needs.approve.result == 'success'`). The `approve` job depends on both `prove` and `plan` — the operator cannot approve until the plan job completes, ensuring the encrypted review artifact is available and the plan has been fully produced. The apply job has a transitive dependency on plan via approve. Apply also produces an age-encrypted `apply-transcript` artifact with fixed phase header, intent, plan SHA, and apply log. Both transcripts use `if: always()` uploads with `if-no-files-found: error`. The apply transcript is built whenever a log file exists (including init/plan failures), not only on success. Plan review encryption is non-blocking — the plan is saved to Azure first; encryption failure produces a safe `review-encryption-failed` warning and a job failure, so the workflow upload's `if-no-files-found: error` enforces fail-closed without the encrypted review. Encryption or upload failures are silently ignored so they never mask the original infrastructure stage.
-4. Run the plan or destroy-plan operation on `foundation.yml`. When the plan completes, read `foundation/<plan-run-id>/<attempt>/manifest.json` from the plans container in Azure. Examine the plan run ID, attempt, and manifest fields (source commit, plan file SHA256, target/backend digest, toolchain digest, intent) through the Azure CLI or authenticated portal.
-5. Dispatch the apply, import, or destroy-apply option on `foundation.yml`. The `apply` job validates the plan job's conclusion through the GitHub API, then creates a fresh audit receipt bound to the binary digest, source commit, root target, executor, upstream run and attempt, exact manifest intent (plan, apply, import, destroy-plan, destroy-apply), destination/backend digest, toolchain digest and expiry within the `foundation-apply` environment using scoped permissions. The receipt is atomically consumed and that exact saved binary is applied — no replanning. Intent mismatch (e.g. plan manifest used for destroy-apply) fails with `digest-mismatch`. Legacy workflow `foundation-plan.yml` paths are rejected to enforce migration.
-6. The `foundation-approve` environment requires Jon's approval. The broker validates successful manual-main plan provenance through the GitHub API and creates a receipt bound to the binary digest, source commit, root target, executor, upstream run and attempt, exact manifest intent (plan, apply, import, destroy-plan, destroy-apply), destination/backend digest, toolchain digest and expiry. The receipt expires within 24 hours of plan creation. Apply re-verifies provenance, bytes, toolchain, target and exact intent, then atomically consumes the receipt via `If-None-Match:*` conditional PUT and applies that exact saved binary. No fallback accepts legacy receipts; only receipts created within the current workflow run are valid.
+- `checks.yml`: formatting, tests, and `terraform init -backend=false` plus `validate` against the pinned modules. No secrets, no OIDC.
+- `backend-smoke.yml`: manual. Creates, reads, leases and deletes a disposable probe blob beside the state.
+- `foundation.yml` (Terraform): manual, main only, one choice of operation.
 
-Dispatch inputs are parsed as data and passed through environment variables; they cannot select shell commands, root paths or source refs. Reruns are rejected: after expiry, failure or a claim, create a new plan and approval. Receipt consumption is deliberately final even if apply fails; a fresh plan must establish current state. The `apply` job reads the environment's required reviewer through GitHub's REST API and fails closed if missing, unreadable or different — no inferred live state from code. The human gate is enforced via the `foundation-apply` environment's protection rules, not matrix or code-level logic.
+| Operation | What runs |
+| --- | --- |
+| `plan` | `plan` job only |
+| `apply` | `plan` job, then `apply` job after approval |
+| `destroy` | `plan` job with `terraform plan -destroy`, then `apply` job after approval |
+
+The `plan` job runs in `foundation-plan`. It saves the plan in private blob storage, uploads an encrypted review and lists resource addresses and actions in the step summary. The `apply` job waits on the `foundation-apply` environment, which is the single human gate. Read the summary and the review before approving.
+
+Before applying, `apply` requires all of:
+
+- attempt 1 of a manual main run of this workflow, with `main` still at the planned commit;
+- a successful `plan` job in the same run;
+- a manifest matching this run, source commit, operation, toolchain and destination, not older than 24 hours;
+- saved plan bytes matching the manifest SHA256;
+- a usable age recipient;
+- a locked immutability policy on the claim container, and a successful one-time `If-None-Match: *` claim.
+
+It then applies the saved plan file without replanning. A claim is final even if the apply fails: start a new run.
+
+Public output is a status, a fixed code and a reason. See `docs/diagnostic-guide.md` for the encrypted detail.
+
+## Importing existing resources
+
+There is no import operation. Add a reviewed `import {}` block to `roots/foundation`, run `apply`, and remove the block in a later change. This source is public, so build the `id` from variables or module outputs and never paste a literal Azure resource ID:
+
+```hcl
+import {
+  to = azurerm_private_endpoint.seed_vault
+  id = "${var.management_resource_group.id}/providers/Microsoft.Network/privateEndpoints/pe-${var.project}-seed-vault"
+}
+```
 
 ## First deployment prerequisites
 
 An administrator must independently review and execute the bootstrap workstream. No setup or cloud mutation happens when tests run.
 
-Configure these **public** repository environments: `foundation-plan`, `foundation-approve`, `foundation-apply`. Each must have exactly one required User reviewer `idejon`, `prevent_self_review=false`, administrator bypass disabled, and exactly one custom deployment policy `{name: main, type: branch}`. The verifier reads those rules through GitHub's REST API and fails closed if missing, unreadable or different. Protect `main` and require the credential-free check; solo development approval is not independent dual control. An administrator who can rewrite repository protections, workflows or Azure access remains trusted.
+Configure these **public** repository environments: `foundation-plan` and `foundation-apply`. Both must have administrator bypass disabled and exactly one custom deployment policy `{name: main, type: branch}`; `foundation-apply` must also have exactly one required User reviewer `idejon` with `prevent_self_review=false`. The verifier reads those rules through GitHub's REST API and fails closed if missing, unreadable or different. Protect `main` and require the credential-free check; solo development approval is not independent dual control. An administrator who can rewrite repository protections, workflows or Azure access remains trusted.
 
-The OIDC/backend smoke has a separate `PLATFORM_BACKEND_SMOKE_ENABLED` repository variable; enabling it permits only the disposable backend smoke, not foundation plan/approval/apply. It still requires `BOOTSTRAP_RECEIPT_JSON` in the protected `foundation-plan` environment. Set `PLATFORM_DEPLOYMENT_ENABLED=true` only after the integration acceptance review. Each plan/apply environment supplies `BOOTSTRAP_RECEIPT_JSON` as an environment secret; the plan environment also supplies `FOUNDATION_TFVARS_JSON`. The latter follows `roots/foundation/variables.tf`. These values are runtime input and must not be committed. Bootstrap receipt schema v1 is produced by `platform-bootstrap`: it identifies Entra target, backend, distinct artifact containers, scoped managed identities and GitHub bindings. Backend must use `use_oidc=true` and `use_azuread_auth=true` with anonymous/shared-key access disabled. No service-principal password, PAT or storage key is used.
+The OIDC/backend smoke has a separate `PLATFORM_BACKEND_SMOKE_ENABLED` repository variable; enabling it permits only the disposable backend smoke, not foundation plan or apply. It still requires `BOOTSTRAP_RECEIPT_JSON` in the protected `foundation-plan` environment. Set `PLATFORM_DEPLOYMENT_ENABLED=true` only after the integration acceptance review. Each plan/apply environment supplies `BOOTSTRAP_RECEIPT_JSON` as an environment secret; the plan environment also supplies `FOUNDATION_TFVARS_JSON`. The latter follows `roots/foundation/variables.tf`. These values are runtime input and must not be committed. Bootstrap receipt schema v1 is produced by `platform-bootstrap`: it identifies Entra target, backend, distinct artifact containers, scoped managed identities and GitHub bindings. Backend must use `use_oidc=true` and `use_azuread_auth=true` with anonymous/shared-key access disabled. No service-principal password, PAT or storage key is used.
 
 Use these identity boundaries from the bootstrap RBAC design:
 
 | Identity | Intended use |
 | --- | --- |
-| `foundation_plan` | Public environment OIDC; target read/plan and state locking; create private plan artifacts |
-| `approval_writer` | Public approval environment OIDC; read plans, create approval receipts; no infrastructure apply |
-| `foundation_apply` | Public apply environment OIDC; approved infrastructure scope, state locking, read plans/approvals and create consumption claims; **no approval writes** |
-| `private_executor` | Future private main-only OIDC; private target scope, read approvals, create consumption; **no approval writes** |
+| `foundation_plan` | Plan environment OIDC; target read/plan and state locking; create private plan artifacts |
+| `foundation_apply` | Apply environment OIDC; approved infrastructure scope, state locking, read plans and create consumption claims |
+| `private_executor` | Future private main-only OIDC; private target scope and consumption claims |
+
+The receipt schema also carries `approval_writer` and an approvals container from an earlier design; this pipeline uses neither.
 
 The consumption container must have a **Locked** Azure time-based immutability policy for at least one day. The executor independently reads its actual ARM policy and then makes a single Blob `PUT` with `If-None-Match: *`. A plain existence check or a writable/deletable ledger is insufficient. No local `verified:true` flag can enable replay protection. Artifact Blob permissions and immutable policy must be tested with the real scoped identities, including negative tests. The policy reader needs ARM read access at the storage account/container. Artifact retention must exceed the 24-hour plan lifetime; retain sensitive artifact access and disposal controls from the bootstrap design.
 
@@ -46,16 +74,17 @@ The foundation provider lockfile must contain Linux runner checksums as well as 
 
 ## Local verification
 
-Run `python3 -m unittest discover -s tests -v`, `python3 -m py_compile scripts/*.py`, and `terraform fmt -check -recursive`. Provider-backed validation is separate from credential-free protocol tests. Tests cover digest/target/source/attempt substitution, stale commits, untrusted upstream events, TTL, immutable one-use claims, environment protections and public workflow boundaries, intent mismatch (both directions), command argument validation, approval gating/job graph (approve requires both `prove` and `plan` to complete before operator review; apply needs only `[approve]` with `needs.approve.result == 'success'`, no direct plan dependency), destroy-plan/destroy-apply flows, legacy protocol rejection, no-plaintext-on-failure, apply transcript encryption (encrypted on any log, never leaks plaintext), failed encryption returns false silently, early failure emits fixed `cli-init-failure`/`cli-plan-failure` codes not generic `unauthorised`, no matrix-based approval bypass, explicit apply gating (needs only `[approve]` with `needs.approve.result == 'success'`, no direct plan dependency), plan review encryption non-blocking with `review-encryption-failed` warning and fail-closed workflow upload, fixed identity stage codes (`github-oidc-token`, `oidc-claims`, `entra-token-exchange`) with generic HTTP failures routed to `remote-failure`, diagnostic transcript behavioral tests (mocked `_age_encrypt` + archive header verification), plan provenance input validation (invalid run IDs, self-reference rejection, invalid SHA256 digest), provenance fail-closed for wrong run ID, wrong attempt, wrong SHA, wrong branch, wrong event type, and failed/skipped conclusions, and apply-rejects-missing-approval scenarios. Tests use no cloud credentials.
+```sh
+python3 -m unittest discover -s tests
+TF_BIN=/path/to/terraform-1.17.2 python3 -m unittest discover -s roots/foundation/tests
+python3 -m py_compile scripts/*.py
+terraform fmt -check -recursive
+```
 
-The REST adapter uses Python's standard library with fixed Azure/GitHub endpoints. HTTP/process failures produce fixed public rejection output; response bodies and Terraform output are not echoed. Azure adapter permissions, actual OIDC environment subjects, backend locking, cloud log redaction and a real saved-plan apply remain acceptance work, not test claims. The unified topology (prove → plan → apply) is verified through runtime-level tests: apply depends solely on `[prove, plan]` (no approve or validate-inputs), plan job verifies its own conclusion via the GitHub API, and the apply transcript is created whenever a log file exists.
+Tests use no cloud credentials. Azure permissions, OIDC subjects, backend locking and a real saved-plan apply remain acceptance work, not test claims.
 
 ## Private execution handoff
 
-`platform-execution` is a separate **private** organization repository with a fixed manual trusted-main workflow. Its `alz-mgmt-dev` job is deliberately impossible to schedule in this draft. Do not enable it until a private environment root and plan producer exist, ARC bootstrap read revocation is independently proven, fixed administrator-written immutable enrollment evidence is verified, and real permission/replay tests pass. A dispatch is a request, never approval. Private Free repositories cannot substitute unavailable environment reviewer gates for the public approval broker.
+`platform-execution` is a separate **private** organization repository with a fixed manual trusted-main workflow. Its `alz-mgmt-dev` job is deliberately impossible to schedule in this draft. Do not enable it until a private environment root and plan producer exist, ARC bootstrap read revocation is independently proven, fixed administrator-written immutable enrollment evidence is verified, and real permission/replay tests pass. A dispatch is a request, never approval.
 
 References: [GitHub environment protections](https://docs.github.com/en/rest/deployments/environments), [HashiCorp AzureRM backend/OIDC](https://developer.hashicorp.com/terraform/language/backend/azurerm), [Azure Blob conditional PUT](https://learn.microsoft.com/en-us/rest/api/storageservices/put-blob), [Azure immutable storage](https://learn.microsoft.com/en-us/azure/storage/blobs/immutable-storage-overview).
-
-## Import action
-
-The `import` operation adds a new Azure resource to Terraform state using the same-run saved plan. It accepts two text inputs — `IMPORT_ADDRESS` (Terraform resource address) and `IMPORT_RESOURCE_ID` (Azure resource ID shape) — validated via environment variables with no shell injection. The plan JSON proves exactly one matching import with no other resource mutations. Apply uses the saved plan file (no direct `terraform import`, no replan). The encrypted transcript is retained on nonzero exit. MVP scope: VM extensions and Azure VMs. See `docs/import-action-guide.md` for the full operator guide.
