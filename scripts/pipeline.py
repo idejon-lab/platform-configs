@@ -58,22 +58,29 @@ def public_address(address):
     return "(redacted)" if re.search(private, address) else address
 
 
-def plan_summary(plan_json, intent):
-    """Markdown lines: resource address and action only, never values or IDs."""
-    counts = " ".join(f"{k}={v}" for k, v in plan_counts(plan_json).items())  # also rejects unknown actions
-    rows, destructive = [], 0
+def plan_changes(plan_json):
+    """(action, public address) for every resource the plan touches; never values or IDs."""
+    changes = []
     for item in plan_json.get("resource_changes", []):
         change = item["change"]
         actions = change["actions"]
         action = "replace" if len(actions) == 2 else actions[0]
         if change.get("importing"):
             action = "import" if action == "no-op" else "import + " + action
-        if action == "no-op":
-            continue
+        if action != "no-op":
+            changes.append((action, public_address(item.get("address", ""))))
+    return changes
+
+
+def plan_summary(plan_json, intent):
+    """Markdown lines: resource address and action only."""
+    counts = " ".join(f"{k}={v}" for k, v in plan_counts(plan_json).items())  # also rejects unknown actions
+    rows, destructive = [], 0
+    for action, address in plan_changes(plan_json):
         if "replace" in action or "delete" in action:
             destructive += 1
             action = f":warning: **{action.upper()}**"
-        rows.append(f"| `{public_address(item.get('address', ''))}` | {action} |")
+        rows.append(f"| `{address}` | {action} |")
     lines = ["## " + ("Destroy plan" if intent == "destroy-plan" else "Plan"), ""]
     if destructive:
         lines += [f":warning: **{destructive} resource(s) will be deleted or replaced.**", ""]
@@ -264,6 +271,8 @@ def create_plan(config, intent):
         archive_log(store, key, log, "plan")
     summarize(*summary)
     output("planned", counts)
+    for action, address in plan_changes(parsed):  # readable through the job log API, unlike the summary
+        print(f"change={action} address={address}")
 
 
 def verify_current_run(commit):
