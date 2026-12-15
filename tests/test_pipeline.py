@@ -45,6 +45,8 @@ class World:
                     "path": ".github/workflows/foundation.yml", "repository": {"full_name": "idejon-lab/platform-configs"}}
         self.head = COMMIT
         self.jobs = [{"name": "plan", "conclusion": "success", "head_sha": COMMIT}]
+        self.live = ["203.0.113.9/32"]  # WireGuard source on the live NSG rule; None = first deploy
+        self.plan_tfvars = None
 
     # Azure
     def __call__(self, config, identity):
@@ -65,6 +67,12 @@ class World:
                 world.blobs[(container, name)] = content
                 world.events.append(f"create {container}/{name}")
         return Store()
+
+    def live_operator_cidrs(self, resource_group, project):
+        self.events.append("read-live-wireguard-source")
+        if isinstance(self.live, Exception):
+            raise self.live
+        return self.live
 
     def locked_days(self, container):
         if self.locked < 1:
@@ -89,6 +97,8 @@ class World:
         if verb == "age":
             Path(args[4]).write_bytes(b"cipher")
         if verb == "plan":
+            tfvars_file = next(a for a in args if a.startswith("-var-file=")).removeprefix("-var-file=")
+            self.plan_tfvars = json.loads(Path(tfvars_file).read_text())
             Path(args[-1].removeprefix("-out=")).write_bytes(b"saved-plan")
         if verb == "show" and "-json" in args:
             return json.dumps(PLAN_JSON).encode()
@@ -112,6 +122,8 @@ class Harness(unittest.TestCase):
             name.unlink()
         tfvars = {k: CONFIG[k] for k in ("tenant_id", "subscription_id", "region", "project")}
         tfvars["bootstrap_artifacts"] = {"account_name": "stfixture", "container_name": "bootstrap"}
+        tfvars["management_resource_group"] = {"name": "rg-fixture", "id": "/subscriptions/" + SUBSCRIPTION + "/resourceGroups/rg-fixture"}
+        tfvars["wireguard"] = {"operator_public_cidrs": ["198.51.100.1/32"], "client_public_key": "k"}
         environment = {"GITHUB_REPOSITORY": "idejon-lab/platform-configs", "GITHUB_REF": "refs/heads/main",
                        "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
                        "GITHUB_SHA": COMMIT, "PLATFORM_DEPLOYMENT_ENABLED": "true", "PLAN_AGE_RECIPIENT": "age1" + "q" * 58,
@@ -202,6 +214,24 @@ class PlanTests(Harness):
         self.assertIn("warning: plan-transcript unavailable\n", self.out)
         self.assertEqual(list(self.root.glob("*.age")), [])
         self.assertNotIn("`plan-transcript`", self.summary)
+
+    def test_plan_uses_the_live_wireguard_source_not_the_stored_one(self):
+        self.assertEqual(self.invoke("plan"), 0, self.out)
+        self.assertEqual(self.world.plan_tfvars["wireguard"]["operator_public_cidrs"], ["203.0.113.9/32"])
+        self.assertIn("operator_source=live-nsg-rule\n", self.out)
+        self.assertNotIn("203.0.113.9", self.out)
+        self.assertNotIn("198.51.100.1", self.out)
+
+    def test_first_deploy_keeps_the_stored_wireguard_source(self):
+        self.world.live = None
+        self.assertEqual(self.invoke("plan"), 0, self.out)
+        self.assertEqual(self.world.plan_tfvars["wireguard"]["operator_public_cidrs"], ["198.51.100.1/32"])
+        self.assertIn("operator_source=tfvars\n", self.out)
+
+    def test_unacceptable_live_rule_stops_before_terraform(self):
+        self.world.live = Rejected("live WireGuard source is not a specific IPv4 range")
+        self.assertEqual(self.invoke("plan"), 1)
+        self.assertEqual([c for c in self.world.commands if c[0] == "terraform"], [])
 
     def test_wrong_tfvars_target_never_reaches_terraform(self):
         self.assertEqual(self.invoke("plan", FOUNDATION_TFVARS_JSON="{}"), 1)

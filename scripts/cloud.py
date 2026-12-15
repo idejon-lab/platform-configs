@@ -5,6 +5,7 @@ from email.utils import formatdate
 import os
 import re
 import urllib.error
+import ipaddress
 import urllib.parse
 import urllib.request
 from protocol import Rejected
@@ -175,6 +176,36 @@ class Azure:
         return self.tokens[scope]
     def store(self, container):
         return BlobStore(self, container)
+    def live_operator_cidrs(self, resource_group, project):
+        """Source addresses on the live WireGuard NSG rule, or None before first deploy.
+
+        lab-control.py refresh-ip owns this rule, so the plan adopts it instead of a stored copy.
+        """
+        nsg = "nsg-" + project + "-hub-nva"
+        path = (f'/subscriptions/{self.config["subscription_id"]}/resourceGroups/{urllib.parse.quote(resource_group, safe="")}'
+                f'/providers/Microsoft.Network/networkSecurityGroups/{urllib.parse.quote(nsg, safe="")}/securityRules/wireguard')
+        try:
+            info = json.loads(request("https://management.azure.com" + path + "?api-version=2023-11-01",
+                                      headers={"Authorization": "Bearer " + self.token("https://management.azure.com/.default")}))["properties"]
+        except RemoteHTTPFailure as error:
+            if error.status == 404:
+                return None
+            raise
+        sources = info.get("sourceAddressPrefixes") or [info.get("sourceAddressPrefix")]
+        if (info.get("access") != "Allow" or info.get("direction") != "Inbound" or info.get("protocol") != "Udp"
+                or info.get("destinationPortRange") != "51820"):
+            raise Rejected("live WireGuard rule is not the expected inbound UDP allow")
+        cidrs = []
+        for source in sources:
+            try:
+                network = ipaddress.ip_network(source, strict=True)
+            except (ValueError, TypeError):
+                raise Rejected("live WireGuard source is not a specific IPv4 range") from None
+            if network.version != 4 or network.prefixlen < 24:
+                raise Rejected("live WireGuard source is not a specific IPv4 range")
+            cidrs.append(str(network))
+        return cidrs
+
     def locked_days(self, container):
         a = self.config["artifact_storage"]
         rg = urllib.parse.quote(a["resource_group_name"], safe="")
