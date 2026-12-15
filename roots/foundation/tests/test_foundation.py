@@ -171,6 +171,23 @@ def fixture():
                                       config_json=json.dumps(config)), connected_network_inventory_confirmed=True)
 
 
+class NvaFirewall(unittest.TestCase):
+    rules = (ROOT / "templates/nftables.tftpl").read_text()
+
+    def test_tunnel_client_may_query_dns_only_from_its_own_address_on_wg0(self):
+        for protocol in ("udp", "tcp"):
+            self.assertIn(f'iifname "wg0" ip saddr 172.30.240.2 {protocol} dport 53 accept', self.rules)
+        # No unrestricted DNS rule, and the default-drop policy stays.
+        for line in self.rules.splitlines():
+            if "dport 53" in line:
+                self.assertIn("ip saddr", line)
+        self.assertIn("policy drop", self.rules)
+
+    def test_dns_rules_sit_in_the_input_chain(self):
+        input_chain = self.rules.split("chain input")[1].split("chain forward")[0]
+        self.assertEqual(input_chain.count("dport 53 accept"), 4)
+
+
 class RenderedCloudInit(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

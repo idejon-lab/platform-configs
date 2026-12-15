@@ -11,6 +11,8 @@ table inet idejon_filter {
   ip saddr 168.63.129.16 udp sport 67 udp dport 68 accept
   ip saddr 10.64.1.0/24 udp dport 53 accept
   ip saddr 10.64.1.0/24 tcp dport 53 accept
+  iifname "wg0" ip saddr 172.30.240.2 udp dport 53 accept
+  iifname "wg0" ip saddr 172.30.240.2 tcp dport 53 accept
   iifname "wg0" ip saddr 172.30.240.2 tcp dport 22 accept
  }
  chain forward {
