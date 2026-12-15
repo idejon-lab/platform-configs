@@ -169,6 +169,9 @@ class PlanTests(Harness):
         self.assertIn("| `azurerm_private_endpoint.seed_vault` | import |", self.summary)
         self.assertNotIn("terraform_data.reviewed_inputs", self.summary)
         self.assertIn("`plan-review`", self.summary)
+        self.assertIn("change=replace address=module.runner.azurerm_linux_virtual_machine.this\n", self.out)
+        self.assertIn("change=import address=azurerm_private_endpoint.seed_vault\n", self.out)
+        self.assertNotIn("address=terraform_data.reviewed_inputs", self.out)
 
     def test_addresses_that_look_private_are_redacted(self):
         for value in ('x.y["10.9.8.7/32"]', 'x.y["%s"]' % SUBSCRIPTION):
