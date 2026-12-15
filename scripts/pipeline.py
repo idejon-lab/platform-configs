@@ -205,7 +205,7 @@ def checkout_modules(log):
         run(["git", "-C", str(path), "checkout", "--detach", "--quiet", commit], log, failure)
 
 
-def configure(config, identity, *, inputs):
+def configure(config, identity, *, inputs, azure=None):
     backend = config["backend"]
     if backend.get("use_oidc") is not True or backend.get("use_azuread_auth") is not True:
         raise Rejected("Entra-only OIDC backend required")
@@ -220,6 +220,13 @@ def configure(config, identity, *, inputs):
         if any(tfvars.get(name) != config.get(name) for name in ("tenant_id", "subscription_id", "region", "project")):
             raise Rejected("foundation input target mismatch")
         validate_enrollment(tfvars, config)
+        if azure is not None:
+            # The WireGuard source address changes with the operator's network and is owned by
+            # lab-control.py, so adopt the live rule instead of a stored copy. First deploy keeps tfvars.
+            live = azure.live_operator_cidrs(tfvars["management_resource_group"]["name"], tfvars["project"])
+            if live:
+                tfvars["wireguard"]["operator_public_cidrs"] = live
+            print("operator_source=" + ("live-nsg-rule" if live else "tfvars"))
         (RUNTIME / "foundation.tfvars.json").write_bytes(canonical(tfvars))
 
 
@@ -237,9 +244,10 @@ def terraform_init(log):
 def create_plan(config, intent):
     log = RUNTIME / "plan.log"
     key = run_key(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])
-    store = Azure(config, "foundation_plan").store(config["artifact_storage"]["plans_container"])
+    azure = Azure(config, "foundation_plan")
+    store = azure.store(config["artifact_storage"]["plans_container"])
     try:
-        configure(config, "foundation_plan", inputs=True)
+        configure(config, "foundation_plan", inputs=True, azure=azure)
         terraform_init(log)
         planfile = RUNTIME / "plan.tfplan"
         destroy = ["-destroy"] if intent == "destroy-plan" else []
