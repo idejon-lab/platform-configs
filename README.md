@@ -1,12 +1,12 @@
 # idejon-lab platform configurations
 
-Published MIT-licensed public infrastructure configuration and deployment controls. Nothing in this repository has been deployed by this work. Keep actual tenant/subscription IDs, bootstrap receipts, operator addresses, inputs, state, plans and logs outside public source.
+Published MIT-licensed public infrastructure configuration and deployment controls. Keep actual tenant/subscription IDs, bootstrap receipts, operator addresses, inputs, state, plans and logs outside public source.
 
 The initial `roots/foundation` deployment is designed for GitHub-hosted runners and builds the network and dedicated amd64 K3s host needed before private runners exist. Private application/environment state and execution are a later activation milestone. This repository is public on GitHub Free; Jon (`idejon`) is the sole development reviewer and may approve his own runs.
 
 ## Current readiness
 
-Authoring and local protocol tests are available. Deployment is disabled by default. `modules.lock.json` now pins the five foundation modules to their existing annotated `v0.1.0` tags and exact peeled commits; each tag was verified against GitHub and its Terraform module source matches the reviewed plan source. No Azure/GitHub OIDC/backend integration has been proved. Terraform 1.17.2 is explicitly pinned after official distribution checksum verification; provider/root validation and cloud acceptance are separate checks. Do not fabricate or move tags to unblock a run. See `docs/` and `roots/foundation` for infrastructure contracts from the foundation workstream.
+The management foundation is deployed through `foundation.yml`. Deployment stays gated by repository variables and the `foundation-apply` reviewer. `modules.lock.json` now pins the five foundation modules to their existing annotated `v0.1.0` tags and exact peeled commits; each tag was verified against GitHub and its Terraform module source matches the reviewed plan source. Terraform 1.17.2 is explicitly pinned after official distribution checksum verification; provider/root validation and cloud acceptance are separate checks. Do not fabricate or move tags to unblock a run. See `docs/` and `roots/foundation` for infrastructure contracts from the foundation workstream.
 
 ## Workflows
 
@@ -83,7 +83,7 @@ python3 -m py_compile scripts/*.py
 terraform fmt -check -recursive
 ```
 
-Tests use no cloud credentials. Azure permissions, OIDC subjects, backend locking and a real saved-plan apply remain acceptance work, not test claims.
+Tests use no cloud credentials. OIDC, backend locking and saved-plan apply have run against Azure. Negative permission and replay tests remain open.
 
 ## Private execution handoff
 

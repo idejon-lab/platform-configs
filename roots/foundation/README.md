@@ -2,8 +2,8 @@
 
 This root composes a single management VNet, a WireGuard/DNS/SNAT appliance,
 a private dedicated amd64 K3s node, and a private endpoint for the existing ARC
-seed vault. It is an unreleased development proof. No Azure plan or deployment
-has been run. Single-node and single-appliance downtime are accepted.
+seed vault. It is an unreleased development proof, deployed through the
+public pipeline. Single-node and single-appliance downtime are accepted.
 
 | Allocation | Address |
 | --- | --- |
@@ -164,10 +164,9 @@ local harness using only Terraform's built-in provider:
 TF_BIN=/absolute/path/to/terraform-1.17.2/terraform python3 -m unittest discover -s roots/foundation/tests -v
 ```
 
-These checks do not prove Azure SKU availability, guest provisioning, DNS/egress,
-WireGuard recovery, CNI policy enforcement, ARC registration or revocation. Those
-remain reviewed first-install acceptance gates. No cloud plan/apply/import/state
-command or guest script was executed while preparing this source.
+These checks do not prove behavior in Azure. A live apply has shown provisioning and WireGuard recovery;
+tunnel DNS has not yet been confirmed from a client. CNI policy enforcement, ARC registration, job isolation and rebuild drills remain
+unproven. The NVA answers DNS from the tunnel client on port 53; replacing the NVA changes its WireGuard key.
 
 Primary references: [AzureRM provider authentication/registration](https://registry.terraform.io/providers/hashicorp/azurerm/4.81.0/docs),
 [Entra-authenticated Azure backend](https://developer.hashicorp.com/terraform/language/backend/azurerm),
