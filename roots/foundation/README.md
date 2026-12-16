@@ -22,6 +22,13 @@ spending cap or continuous availability is provided. Register Microsoft.DevTestL
 before applying. See the workspace `bootstrap/lab-operations.md` for manual power
 controls, changing-IP recovery, publication boundaries and ARC App setup.
 
+## Environment state endpoint
+
+A manual-approval private endpoint (`10.64.2.5`) and the `privatelink.blob.core.windows.net` zone reach
+the environment state account that `platform-bootstrap` creates in the bootstrap resource group. Run that
+bootstrap first. After the first apply, an administrator approves the endpoint connection. The zone link
+falls back to internet resolution for blob hosts that the zone does not list.
+
 ## Trust and startup sequence
 
 1. Administrator bootstrap supplies an existing management RG, vault, and
