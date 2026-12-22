@@ -141,6 +141,16 @@ variable "runner_bootstrap" {
   }
 }
 
+variable "runner_rebuild_generation" {
+  type        = string
+  default     = ""
+  description = "Optional label for a runner rebuild drill. Changing it replaces the runner VM (and resources that reference it, such as its readiness extension and shutdown schedule) and nothing else: NVA, network and vault endpoint are unchanged. Empty keeps the runner custom data identical to earlier deployments."
+  validation {
+    condition     = can(regex("^[A-Za-z0-9._-]{0,32}$", var.runner_rebuild_generation))
+    error_message = "Use up to 32 letters, digits, dots, underscores or hyphens, or leave it empty."
+  }
+}
+
 variable "bootstrap_artifacts" {
   type        = object({ account_name = string, container_name = string })
   description = "Authenticated bootstrap artifact coordinates from receipt.artifact_storage.account_name/bootstrap_artifacts_container. Existing enrollment UAMI needs Blob Data Reader on this container."
