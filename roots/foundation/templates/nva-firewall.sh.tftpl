@@ -1,0 +1,59 @@
+# Environment firewall rules, delivered by this extension so that the NVA's custom data, and
+# with it the VM and its WireGuard key, stay as they are. Safe to run again.
+set -eu
+conf=/etc/nftables.conf
+new=/etc/nftables.conf.idejon-new
+start=/etc/nftables.conf.idejon-start
+previous=/etc/nftables.conf.idejon-previous
+test -s "$conf"
+cat > "$new" <<'IDEJON_NFTABLES'
+${nftables}IDEJON_NFTABLES
+chmod 0644 "$new"
+if ! nft -c -f "$new"; then
+  rm -f "$new"
+  echo 'ERROR: the new nftables ruleset failed its check. The file and the loaded ruleset are unchanged.' >&2
+  exit 1
+fi
+# From here every way out but success puts back the file this run started with, and reloads
+# it if the new ruleset was loaded, so the file and the loaded ruleset always agree.
+idejon_stage=none
+idejon_restore() {
+  [ "$idejon_stage" = complete ] && return 0
+  rm -f "$new"
+  [ "$idejon_stage" = none ] && { rm -f "$start"; return 0; }
+  if ! mv -f "$start" "$conf"; then
+    echo 'ERROR: the nftables file this run started with could not be put back.' >&2
+  elif [ "$idejon_stage" = saved ]; then
+    echo 'ERROR: the new nftables ruleset was not loaded. The file and the loaded ruleset are unchanged.' >&2
+  elif nft -f "$conf"; then
+    echo 'ERROR: the loaded ruleset is not the expected one. The file and ruleset this run started with were restored.' >&2
+  else
+    echo 'ERROR: the loaded ruleset is not the expected one and the one this run started with could not be reloaded.' >&2
+  fi
+}
+trap idejon_restore EXIT
+trap 'exit 1' HUP INT TERM
+cp -p "$conf" "$start"
+idejon_stage=saved
+# File first, then one transaction: if the load fails, the kernel keeps the loaded ruleset.
+mv -f "$new" "$conf"
+nft -f "$conf"
+idejon_stage=loaded
+idejon_verify_firewall() {
+  nft list set inet idejon_filter internal_v4 | grep -Fq '${internal_cidr}' || return 1
+  nft list set ip idejon_nat internal_v4 | grep -Fq '${internal_cidr}' || return 1
+  forward=$(nft list chain inet idejon_filter forward) || return 1
+  postrouting=$(nft list chain ip idejon_nat postrouting) || return 1
+  nft list chain inet idejon_filter input | grep -Fq 'policy drop' || return 1
+  printf '%s\n' "$forward" | grep -Fq 'policy drop' || return 1
+%{ for cidr in workload_cidrs ~}
+  printf '%s\n' "$forward" | grep -Fq 'ip daddr ${cidr}' || return 1
+  printf '%s\n' "$forward" | grep -Fq 'ip saddr ${cidr}' || return 1
+  printf '%s\n' "$postrouting" | grep -Fq 'ip saddr ${cidr}' || return 1
+%{ endfor ~}
+}
+idejon_verify_firewall || exit 1
+systemctl is-active nftables
+idejon_stage=complete
+# Keep the replaced file for manual back-out, only when this run changed something.
+if cmp -s "$start" "$conf"; then rm -f "$start"; else mv -f "$start" "$previous"; fi

@@ -1,5 +1,5 @@
 output "network" {
-  description = "Management VNet and stable subnet identifiers, with no peering required."
+  description = "Management VNet and stable subnet identifiers."
   value       = { id = module.network.id, subnets = module.network.subnets }
 }
 output "nva" {

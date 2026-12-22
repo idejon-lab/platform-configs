@@ -5,10 +5,12 @@ by the isolated rendering harness, and no guest commands are executed.
 """
 import importlib.util
 import io
+import ipaddress
 import hashlib
 import base64
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -202,6 +204,9 @@ class RenderedCloudInit(unittest.TestCase):
         main = (ROOT / "main.tf").read_text()
         guard = main[main.index('resource "terraform_data"'):main.index('module "network"')]
         (cls.harness / "main.tf").write_text('locals {\n nva_ip = "10.64.0.4"\n runner_ip = "10.64.1.4"\n}\n' + guard)
+        # The environment list, without the Azure resource that follows it.
+        environments = (ROOT / "environment_network.tf").read_text()
+        (cls.harness / "environments.tf").write_text(environments[:environments.index('resource "')])
         result = cls.run_tf("init", "-backend=false", "-input=false", "-no-color")
         if result.returncode:
             raise RuntimeError(result.stderr + result.stdout)
@@ -337,6 +342,269 @@ class RenderedCloudInit(unittest.TestCase):
         result = self.run_tf("plan", "-refresh=false", "-input=false", "-no-color", "-var-file=fixture.tfvars.json")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("HTTPS URL", result.stderr)
+
+
+class NvaEnvironmentFirewall(unittest.TestCase):
+    """The ruleset the NVA extension installs, and the script that installs it. nft is never run here."""
+
+    WORKLOADS = "10.65.1.0/24"
+    RULE = re.compile(r'(?:iifname "(\w+)" )?ip saddr (\S+) ip daddr (!= @internal_v4|\S+) (tcp|udp) dport (?:\{ ([\d, ]+) \}|(\d+)) accept')
+
+    @classmethod
+    def setUpClass(cls):
+        RenderedCloudInit.setUpClass.__func__(cls)
+        (cls.harness / "fixture.tfvars.json").write_text(json.dumps(fixture()))
+        result = cls.run_tf("console", "-var-file=fixture.tfvars.json", "-no-color",
+                            stdin='jsonencode({nva=yamldecode(local.nva_cloud_init),raw=local.nva_cloud_init,ready=local.nva_ready_script})\n')
+        if result.returncode:
+            raise RuntimeError(result.stderr)
+        rendered = json.loads(json.loads(result.stdout))
+        cls.custom_data = rendered["raw"]
+        cls.script = rendered["ready"]
+        cls.base = next(f["content"] for f in rendered["nva"]["write_files"] if f["path"] == "/etc/nftables.conf")
+        cls.readiness = (ROOT / "templates/nva-ready.sh").read_text()
+        cls.update = cls.script[len(cls.readiness):]
+        cls.rules = cls.update.split("<<'IDEJON_NFTABLES'\n")[1].split("IDEJON_NFTABLES\n")[0]
+
+    tearDownClass = RenderedCloudInit.__dict__["tearDownClass"]
+    run_tf = RenderedCloudInit.__dict__["run_tf"]
+
+    @staticmethod
+    def chain(rules, table, name):
+        body = rules.split(f"table {table} {{")[1].split(f" chain {name} {{\n")[1].split("\n }\n")[0]
+        return [line.strip() for line in body.splitlines()]
+
+    def forwarded(self, rules, interface, source, destination, protocol, port):
+        """Verdict for the first packet of a connection crossing the NVA."""
+        table = rules.split("table inet idejon_filter {")[1].split("table ip idejon_nat")[0]
+        internal = [ipaddress.ip_network(n) for n in re.search(r"set internal_v4 \{.*elements = \{ (.*?) \}", table).group(1).split(", ")]
+        lines = self.chain(rules, "inet idejon_filter", "forward")
+        self.assertEqual(lines[:3], ["type filter hook forward priority 0; policy drop;",
+                                     "ct state established,related accept", "ct state invalid drop"])
+        source, destination = ipaddress.ip_address(source), ipaddress.ip_address(destination)
+        for line in lines[3:]:
+            match = self.RULE.fullmatch(line)
+            self.assertIsNotNone(match, f"unreviewed rule shape: {line}")
+            iif, saddr, daddr, proto, ports, single = match.groups()
+            to = not any(destination in n for n in internal) if daddr.startswith("!=") else destination in ipaddress.ip_network(daddr)
+            if ((iif is None or iif == interface) and source in ipaddress.ip_network(saddr) and to and proto == protocol
+                    and port in [int(p) for p in (ports or single).split(",")]):
+                return "accept"
+        return "drop"
+
+    def test_custom_data_is_unchanged_and_carries_no_environment_rule(self):
+        self.assertEqual(hashlib.sha256(self.custom_data.encode()).hexdigest(), RenderedCloudInit.MAIN_NVA_CUSTOM_DATA_SHA256)
+        self.assertNotIn("10.65.", self.custom_data)
+        self.assertNotIn("10.64.0.0/12", self.custom_data)
+        self.assertEqual(self.base.count("elements = { 10.64.0.0/16, 172.30.240.0/24 }"), 2)
+        self.assertEqual(self.forwarded(self.base, "eth0", "10.65.1.4", "1.1.1.1", "tcp", 443), "drop")
+
+    def test_extension_changes_and_keeps_the_readiness_checks(self):
+        self.assertTrue(self.script.startswith(self.readiness))
+        self.assertNotEqual(self.script, self.readiness)
+        syntax = subprocess.run(["/bin/sh", "-n"], input=self.script, text=True, capture_output=True)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+        self.assertLess(self.update.index('nft -c -f "$new"'), self.update.index('mv -f "$new" "$conf"'))
+        self.assertLess(self.update.index('mv -f "$new" "$conf"'), self.update.rindex('nft -f "$conf"'))
+        self.assertNotIn("${", self.script)
+        self.assertNotIn("%{", self.script)
+
+    def test_ruleset_differs_from_custom_data_only_by_the_environment_rules(self):
+        self.assertEqual(self.rules.count("elements = { 10.64.0.0/12, 172.30.240.0/24 }"), 2)
+        added = [line.strip() for line in self.rules.splitlines() if line not in self.base.splitlines()]
+        self.assertEqual(added, [
+            "set internal_v4 { type ipv4_addr; flags interval; elements = { 10.64.0.0/12, 172.30.240.0/24 }; }",
+            'iifname "wg0" ip saddr 172.30.240.2 ip daddr 10.65.1.0/24 tcp dport { 22, 443, 6443 } accept',
+            "ip saddr 10.65.1.0/24 ip daddr != @internal_v4 tcp dport { 80, 443 } accept",
+            "ip saddr 10.65.1.0/24 ip daddr != @internal_v4 udp dport 123 accept",
+            "set internal_v4 { type ipv4_addr; flags interval; elements = { 10.64.0.0/12, 172.30.240.0/24 }; }",
+            "ip saddr 10.65.1.0/24 ip daddr != @internal_v4 masquerade",
+        ])
+        removed = [line.strip() for line in self.base.splitlines() if line not in self.rules.splitlines()]
+        self.assertEqual(removed, ["set internal_v4 { type ipv4_addr; flags interval; elements = { 10.64.0.0/16, 172.30.240.0/24 }; }"] * 2)
+        # Input chain, and with it NVA DNS and SSH, is exactly as before: nothing admits dev01.
+        self.assertEqual(self.chain(self.rules, "inet idejon_filter", "input"), self.chain(self.base, "inet idejon_filter", "input"))
+        self.assertIn("policy drop", self.chain(self.rules, "inet idejon_filter", "input")[0])
+        self.assertNotIn("10.65.", "\n".join(self.chain(self.rules, "inet idejon_filter", "input")))
+        self.assertEqual(self.chain(self.rules, "ip idejon_nat", "postrouting")[1:], [
+            "ip saddr 10.64.1.0/24 ip daddr != @internal_v4 masquerade",
+            "ip saddr 10.65.1.0/24 ip daddr != @internal_v4 masquerade"])
+
+    def test_no_environments_installs_the_custom_data_ruleset_again(self):
+        path = self.harness / "environments.tf"
+        original = path.read_text()
+        emptied = re.sub(r"environments = \{.*?\n  \}", "environments = {}", original, flags=re.S)
+        self.assertNotEqual(emptied, original)
+        self.assertNotIn("10.65.", emptied)
+        try:
+            path.write_text(emptied)
+            result = self.run_tf("console", "-var-file=fixture.tfvars.json", "-no-color", stdin="jsonencode(local.nva_ready_script)\n")
+        finally:
+            path.write_text(original)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        script = json.loads(json.loads(result.stdout))
+        self.assertEqual(script.split("<<'IDEJON_NFTABLES'\n")[1].split("IDEJON_NFTABLES\n")[0], self.base)
+        self.assertNotIn("10.65.", script)
+        self.assertNotIn("10.64.0.0/12", script)
+
+    def test_allowed_flows(self):
+        for flow in [("wg0", "172.30.240.2", "10.65.1.4", "tcp", 22), ("wg0", "172.30.240.2", "10.65.1.4", "tcp", 443),
+                     ("wg0", "172.30.240.2", "10.65.1.4", "tcp", 6443), ("eth0", "10.65.1.4", "1.1.1.1", "tcp", 80),
+                     ("eth0", "10.65.1.4", "1.1.1.1", "tcp", 443), ("eth0", "10.65.1.4", "20.60.0.1", "udp", 123),
+                     # Unchanged: the tunnel into management and runner egress.
+                     ("wg0", "172.30.240.2", "10.64.1.4", "tcp", 6443), ("eth0", "10.64.1.4", "1.1.1.1", "tcp", 443),
+                     ("eth0", "10.64.1.4", "20.60.0.1", "udp", 123)]:
+            with self.subTest(flow=flow):
+                self.assertEqual(self.forwarded(self.rules, *flow), "accept")
+
+    def test_everything_else_from_or_to_dev01_meets_the_drop_policy(self):
+        for flow in [("eth0", "10.65.1.4", "10.64.2.4", "tcp", 443), ("eth0", "10.65.1.4", "10.64.2.5", "tcp", 443),
+                     ("eth0", "10.65.1.4", "10.64.1.4", "tcp", 22), ("eth0", "10.65.1.4", "10.64.1.4", "tcp", 6443),
+                     ("eth0", "10.65.1.4", "10.64.3.4", "tcp", 443), ("eth0", "10.65.1.4", "10.66.1.4", "tcp", 443),
+                     ("eth0", "10.65.1.4", "10.79.255.254", "tcp", 443), ("eth0", "10.65.1.4", "172.30.240.2", "tcp", 443),
+                     ("eth0", "10.65.1.4", "1.1.1.1", "tcp", 25), ("eth0", "10.65.1.4", "1.1.1.1", "tcp", 22),
+                     ("eth0", "10.65.1.4", "1.1.1.1", "udp", 53), ("eth0", "10.65.1.4", "1.1.1.1", "udp", 443),
+                     # Only the workloads subnet, only the tunnel client, only three ports.
+                     ("eth0", "10.65.2.4", "1.1.1.1", "tcp", 443), ("wg0", "172.30.240.2", "10.65.2.4", "tcp", 443),
+                     ("wg0", "172.30.240.2", "10.65.1.4", "tcp", 80), ("wg0", "172.30.240.3", "10.65.1.4", "tcp", 22),
+                     ("eth0", "172.30.240.2", "10.65.1.4", "tcp", 22), ("wg0", "172.30.240.2", "10.66.1.4", "tcp", 22),
+                     # The runner cannot use the NVA to reach dev01 or any other pool address.
+                     ("eth0", "10.64.1.4", "10.65.1.4", "tcp", 443), ("eth0", "10.64.1.4", "10.66.1.4", "tcp", 443)]:
+            with self.subTest(flow=flow):
+                self.assertEqual(self.forwarded(self.rules, *flow), "drop")
+
+    # Lists only the set or chain asked for, from the ruleset last loaded, as nft does.
+    NFT = """#!/usr/bin/python3
+import os, shutil, sys
+from pathlib import Path
+fixture, args = Path(os.environ["FIXTURE"]), sys.argv[1:]
+with open(fixture / "nft.log", "a") as log:
+    log.write(" ".join(args) + "\\n")
+if args[0] == "-c":
+    sys.exit(1 if os.environ["NFT_CHECK_FAILS"] else 0)
+if args[0] == "-f":
+    if os.environ["NFT_LOAD_FAILS"]:
+        sys.exit(1)
+    # A fault in the first load only, so that the reload of the restored file is a faithful one.
+    lost = os.environ["NFT_LOAD_LOSES"] if not (fixture / "lost").exists() else ""
+    (fixture / "lost").touch()
+    lines = Path(args[1]).read_text().splitlines(keepends=True)
+    (fixture / "loaded").write_text("".join(line for line in lines if not lost or lost not in line))
+    sys.exit(0)
+kind, family, table, name = args[1:5]
+body = (fixture / "loaded").read_text().split(f"table {family} {table} {{\\n")[1].split("\\n}\\n")[0]
+if os.environ["NFT_LIST_STALE"]:
+    sys.exit(0)
+if kind == "set":
+    print(next(line for line in body.splitlines() if line.startswith(f" set {name} ")))
+else:
+    print(f" chain {name} {{\\n" + body.split(f" chain {name} {{\\n")[1].split("\\n }")[0] + "\\n }")
+"""
+    MV = """#!/bin/sh
+case "$MV_FAILS:$2" in 1:*.idejon-new) exit 1 ;; esac
+exec /bin/mv "$@"
+"""
+
+    def install(self, tmp, **failures):
+        for name, body in (("nft", self.NFT), ("mv", self.MV), ("systemctl", "#!/bin/sh\nexit 0\n")):
+            (tmp / name).write_text(body)
+            (tmp / name).chmod(0o755)
+        script = self.update.replace("/etc/nftables.conf", str(tmp / "nftables.conf"))
+        env = os.environ | {"PATH": f"{tmp}{os.pathsep}{os.environ['PATH']}", "FIXTURE": str(tmp), "NFT_CHECK_FAILS": "",
+                            "NFT_LOAD_FAILS": "", "NFT_LOAD_LOSES": "", "NFT_LIST_STALE": "", "MV_FAILS": ""} | failures
+        return subprocess.run(["/bin/sh"], input=script, text=True, capture_output=True, timeout=60, env=env)
+
+    def state(self, tmp):
+        return {path.name: path.read_text() for path in tmp.iterdir() if path.name.startswith(("nftables.conf", "loaded"))}
+
+    def started(self, tmp, conf, previous=None):
+        (tmp / "nftables.conf").write_text(conf)
+        (tmp / "loaded").write_text(conf)
+        if previous is not None:
+            (tmp / "nftables.conf.idejon-previous").write_text(previous)
+        return {"nftables.conf": conf, "loaded": conf} | ({} if previous is None else {"nftables.conf.idejon-previous": previous})
+
+    def test_installs_once_and_reruns_without_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            self.started(tmp, self.base)
+            result = self.install(tmp)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            expected = {"nftables.conf": self.rules, "nftables.conf.idejon-previous": self.base, "loaded": self.rules}
+            self.assertEqual(self.state(tmp), expected)
+            self.assertEqual((tmp / "nftables.conf").stat().st_mode & 0o777, 0o644)
+            # The verification asked for each set and chain by family, table and name.
+            listed = [line for line in (tmp / "nft.log").read_text().splitlines() if line.startswith("list")]
+            self.assertEqual(listed, ["list set inet idejon_filter internal_v4", "list set ip idejon_nat internal_v4",
+                                      "list chain inet idejon_filter forward", "list chain ip idejon_nat postrouting",
+                                      "list chain inet idejon_filter input"])
+            again = self.install(tmp)
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertEqual(self.state(tmp), expected)
+
+    def test_every_failure_leaves_the_file_and_ruleset_this_run_started_with(self):
+        # An older previous copy must survive, and must never be what gets restored.
+        cases = [("NFT_CHECK_FAILS", "1", "unchanged"), ("MV_FAILS", "1", "unchanged"), ("NFT_LOAD_FAILS", "1", "unchanged"),
+                 ("NFT_LIST_STALE", "1", "restored"),
+                 # Each object is checked on its own: a rule missing from one chain is not hidden by another.
+                 ("NFT_LOAD_LOSES", "masquerade", "restored"), ("NFT_LOAD_LOSES", "ip daddr 10.65.1.0/24", "restored"),
+                 ("NFT_LOAD_LOSES", "udp dport 123", None)]
+        for start in (self.base, self.rules):
+            for failure, value, message in cases:
+                with self.subTest(failure=failure, value=value, rerun=start is self.rules), tempfile.TemporaryDirectory() as directory:
+                    tmp = Path(directory)
+                    expected = self.started(tmp, start, previous="older generation\n")
+                    result = self.install(tmp, **{failure: value})
+                    if message is None:  # Not a rule the verification looks for; shown so the limit is plain.
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        continue
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(message, result.stderr)
+                    self.assertEqual(self.state(tmp), expected)
+                    if failure == "NFT_CHECK_FAILS":
+                        self.assertEqual((tmp / "nft.log").read_text().splitlines(), [f"-c -f {tmp}/nftables.conf.idejon-new"])
+
+    def test_missing_ruleset_file_stops_before_anything_is_written(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            result = self.install(tmp)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(self.state(tmp), {})
+            self.assertFalse((tmp / "nft.log").exists())
+
+    # SHA-256 of main's hub_nva rule map (fixture above), as sorted JSON. Computed by evaluating main's security.tf.
+    MAIN_HUB_NVA_RULES_SHA256 = "3914de6a5419a38c2fe6eb0381372ca0e0a4f6bb76ce966b157a767154061d51"
+
+    def nsg_rules(self, empty):
+        """hub_nva rules and the other subnets' rules, evaluated from the real security.tf locals."""
+        source = (ROOT / "security.tf").read_text()
+        (self.harness / "security.tf").write_text('locals {\n vpn_cidr = "172.30.240.0/24"\n}\n' + source[:source.index('module "nsg"')])
+        path = self.harness / "environments.tf"
+        original = path.read_text()
+        try:
+            if empty:
+                path.write_text(re.sub(r"environments = \{.*?\n  \}", "environments = {}", original, flags=re.S))
+            result = self.run_tf("console", "-var-file=fixture.tfvars.json", "-no-color",
+                                 stdin="jsonencode({rules=local.nsg_rules,environments=length(local.environments)})\n")
+        finally:
+            path.write_text(original)
+            (self.harness / "security.tf").unlink()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(json.loads(result.stdout))
+
+    def test_no_environments_leaves_exactly_the_rules_main_has(self):
+        empty, dev01 = self.nsg_rules(True), self.nsg_rules(False)
+        self.assertEqual((empty["environments"], dev01["environments"]), (0, 1))
+        digest = hashlib.sha256(json.dumps(empty["rules"]["hub_nva"], sort_keys=True).encode()).hexdigest()
+        self.assertEqual(digest, self.MAIN_HUB_NVA_RULES_SHA256)
+        self.assertNotIn("10.65.", json.dumps(empty["rules"]))
+        added = {name: rule for name, rule in dev01["rules"]["hub_nva"].items() if name not in empty["rules"]["hub_nva"]}
+        self.assertEqual(sorted(added), ["dev01_recovery_out", "dev01_time_transit", "dev01_web_transit"])
+        self.assertEqual({name: rule for name, rule in dev01["rules"]["hub_nva"].items() if name not in added}, empty["rules"]["hub_nva"])
+        self.assertEqual({k: v for k, v in dev01["rules"].items() if k != "hub_nva"}, {k: v for k, v in empty["rules"].items() if k != "hub_nva"})
+        # The peering follows the same map. This reads the source; it does not plan the resource.
+        self.assertIn('resource "azurerm_virtual_network_peering" "environment" {\n  for_each                     = local.environments\n',
+                      (ROOT / "environment_network.tf").read_text())
 
 
 class K3sReadinessScripts(unittest.TestCase):

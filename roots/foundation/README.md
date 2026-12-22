@@ -29,6 +29,89 @@ the environment state account that `platform-bootstrap` creates in the bootstrap
 bootstrap first. After the first apply, an administrator approves the endpoint connection. The zone link
 falls back to internet resolution for blob hosts that the zone does not list.
 
+## dev01 connectivity (not applied)
+
+**Status: on a local branch only. Not merged, not planned, not applied. Tested offline only.** It is step 2 of
+the workspace design `docs/dev01-connectivity-design.md`. Step 1, the peering role in `platform-bootstrap`,
+must be in place before this is applied, or the peering fails with an authorisation error.
+
+It adds three things, all in the management resource group:
+
+| Address | Change | What it is |
+| --- | --- | --- |
+| `azurerm_virtual_network_peering.environment["dev01"]` | create | Management half of the peering to `vnet-<project>-dev01`: network access on, forwarded traffic off, no gateways. The remote ID is built from `subscription_id` and fixed names, so planning reads nothing in the dev01 group |
+| `module.nsg["hub_nva"]` | update in place | Inbound from `10.65.1.0/24`: TCP 80/443 to `Internet`, UDP 123 to `AzureCloud`. Outbound from `172.30.240.0/24` to `10.65.1.0/24`: TCP 22, 443, 6443 |
+| `azurerm_virtual_machine_extension.nva_ready` | update in place | The readiness script, followed by a step that installs a new `/etc/nftables.conf` |
+
+The new ruleset widens `internal_v4` to the `10.64.0.0/12` pool plus the tunnel range, lets the tunnel client
+reach `10.65.1.0/24` on TCP 22, 443 and 6443, and forwards and masquerades `10.65.1.0/24` to addresses outside
+`internal_v4` on TCP 80/443 and UDP 123. The input chain, dnsmasq and WireGuard are unchanged. The lone
+management half carries no traffic until `platform-execution` creates the dev01 half, its routes and its NSG
+rules.
+
+**What enforces isolation.** The NVA rules cover only traffic that reaches the NVA: dev01 egress, which dev01's
+own route table sends there, and the tunnel. Once both halves exist, every management subnet gets a system
+route to `10.65.0.0/16` that is more specific than any default route, so runner-to-dev01 traffic goes straight
+across the peering and never passes the NVA. Runner-to-dev01 and dev01-to-management are refused by the
+network security groups: the runner subnet's outbound deny, the private-endpoint and management subnets'
+denies, the NVA subnet's inbound deny, and dev01's inbound rules. The NVA drop policy is a second layer, and
+only where dev01's own routes send traffic to it; the dev01 identity owns those routes. The forward-chain
+tests here show what the NVA does with a packet it receives, nothing more.
+
+Each environment's three NSG rules take their priorities from its `nsg_slot` in `environment_network.tf`, so
+adding an environment does not renumber another's rules.
+
+**Two sources of nftables.** The NVA's custom data still carries the first ruleset, because changing custom
+data replaces the NVA and its WireGuard key. `templates/nftables.tftpl` renders both: without environments for
+custom data, with `local.environments` (`environment_network.tf`) for the extension. A rebuilt NVA boots with
+the base ruleset and is expected to receive the environment rules from the extension in the same apply. Fold the two
+together at the next deliberate NVA rebuild.
+
+The extension step writes the ruleset beside the live file and checks it with `nft -c -f`. If the check
+fails, nothing has changed and the extension fails. Otherwise it keeps a copy of the live file, renames the
+new file over `/etc/nftables.conf`, loads it in one transaction and checks the loaded set and chains. On any
+failure or interruption after the copy, it puts back the file the run started with, and reloads it if the
+new ruleset had been loaded, so the file and the loaded ruleset agree. Only a successful change writes
+`/etc/nftables.conf.idejon-previous`, the file that was replaced. Running it again changes nothing. The
+check of the loaded ruleset looks for the widened set, both drop policies and each environment's address in
+the forward and NAT chains; it does not compare every rule.
+
+**Before approving the apply**
+
+- Both VMs must be running: the extension runs inside the NVA. Plan and apply on the same day, before the
+  midnight shutdown.
+- The plan summary must list exactly the three addresses above: 1 create, 2 updates.
+- **Stop if anything is replaced or deleted, or if any `module.nva` or `module.runner` address appears.** The
+  pipeline only warns. A VM address means custom data changed; replacing the NVA changes its WireGuard key.
+
+**After the apply**, over the tunnel: `sudo nft list ruleset` on the NVA shows the `10.65.1.0/24` rules;
+`lab status` and both acceptance jobs pass as before. Look again after the next morning start, to confirm
+the rules survive a deallocation. Data-plane checks from dev01 wait for a VM there.
+
+**If the extension fails.** The old ruleset stays loaded and on disk. The peering and the NSG rules may
+already have been applied; they are harmless without the dev01 half. It is not known whether a failed
+update leaves the new settings in Terraform state. If it does, the next plan shows no change for the
+extension and the script does not run again. The script runs again when its settings change, so the way
+forward is a reviewed change to the script (fix forward). `foundation.yml` has plan, apply and destroy and no
+replace operation, so replacing only `azurerm_virtual_machine_extension.nva_ready` cannot be asked for from
+the workflow; it would need a reviewed source change that forces that one resource to be recreated, which
+has not been tried. Never replace the VM for this.
+
+**Back-out.** Set `environments = {}` in `environment_network.tf`, then plan and apply. Expect 1 delete (the
+peering) and 2 updates; the extension then installs the custom-data ruleset again. A plain revert of this
+change also removes the peering and the NSG rules, which is enough to stop dev01 traffic, but it leaves the
+environment rules in `/etc/nftables.conf` on the NVA until someone restores
+`/etc/nftables.conf.idejon-previous` by hand or the NVA is rebuilt.
+
+**Not proven.** `nft` was not available where this was written, so the rendered ruleset has not been through
+`nft -c`; the extension does that on the NVA before loading. Also untested: that Azure reruns the NVA
+extension when its settings change (only the runner's has done so), that reloading keeps established flows
+such as the tunnel and a running job, that nothing rewrites `/etc/nftables.conf` at boot (cloud-init writes
+files once per instance, and a deallocated VM keeps its instance ID, but this was not observed here), the
+plan shape against real state, and that forwarded traffic off on this half is enough. The dev01 half must
+have forwarded traffic on, because internet replies and tunnel traffic arrive in dev01 forwarded by the NVA;
+that is set in `platform-execution`, not here.
+
 ## Trust and startup sequence
 
 1. Administrator bootstrap supplies an existing management RG, vault, and
@@ -153,8 +236,8 @@ conflicts when the fresh host enrolls under the same name.
 ## Deliberate boundaries and deviations
 
 The original multi-VNet/shared-host idea is replaced with one isolated management
-VNet and dedicated runner host as agreed. No peering or application infrastructure
-is needed at this stage. External ID, application gateway and ARM64 remain later
+VNet and dedicated runner host as agreed. No application infrastructure is needed
+at this stage; the one peering is described under "dev01 connectivity" above. External ID, application gateway and ARM64 remain later
 milestones.
 
 Public runners use Azure ARM control-plane resources only in this root: VM/NIC,
@@ -189,6 +272,9 @@ local harness using only Terraform's built-in provider:
 ```sh
 TF_BIN=/absolute/path/to/terraform-1.17.2/terraform python3 -m unittest discover -s roots/foundation/tests -v
 ```
+
+`terraform -chdir=roots/foundation test` checks the peering flags and the NVA subnet's rules against a mocked
+provider. It needs the initialised root and the sibling modules.
 
 These checks do not prove behavior in Azure. A live apply has shown provisioning and WireGuard recovery;
 tunnel DNS has not yet been confirmed from a client. CNI policy enforcement, ARC registration, job isolation and rebuild drills remain
