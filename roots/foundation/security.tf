@@ -2,8 +2,14 @@ locals {
   deny_in  = { priority = 4096, direction = "Inbound", access = "Deny", protocol = "*", destination_ports = ["*"], sources = ["*"], destination = "*" }
   deny_out = merge(local.deny_in, { direction = "Outbound" })
   allow    = { priority = 200, direction = "Inbound", access = "Allow", protocol = "Tcp", destination_ports = ["443"], sources = ["*"], destination = "*" }
+  # Per environment: workload egress through the NVA, and the tunnel's way out to the workloads.
+  environment_nva_rules = merge([for name, environment in local.environments : {
+    "${name}_web_transit"  = merge(local.allow, { priority = 150 + 20 * environment.nsg_slot, destination_ports = ["80", "443"], sources = [environment.workloads_cidr], destination = "Internet" })
+    "${name}_time_transit" = merge(local.allow, { priority = 160 + 20 * environment.nsg_slot, protocol = "Udp", destination_ports = ["123"], sources = [environment.workloads_cidr], destination = "AzureCloud" })
+    "${name}_recovery_out" = merge(local.allow, { priority = 150 + 10 * environment.nsg_slot, direction = "Outbound", destination_ports = ["22", "443", "6443"], sources = [local.vpn_cidr], destination = environment.workloads_cidr })
+  }]...)
   nsg_rules = {
-    hub_nva = {
+    hub_nva = merge(local.environment_nva_rules, {
       wireguard    = merge(local.allow, { priority = 100, protocol = "Udp", destination_ports = ["51820"], sources = var.wireguard.operator_public_cidrs, destination = local.nva_ip })
       dns_udp      = merge(local.allow, { priority = 110, protocol = "Udp", destination_ports = ["53"], sources = ["10.64.1.0/24"], destination = local.nva_ip })
       dns_tcp      = merge(local.allow, { priority = 120, destination_ports = ["53"], sources = ["10.64.1.0/24"], destination = local.nva_ip })
@@ -16,7 +22,7 @@ locals {
       recovery_out = merge(local.allow, { priority = 140, direction = "Outbound", destination_ports = ["22", "443", "6443"], sources = [local.vpn_cidr], destination = "10.64.0.0/16" })
       deny_in      = local.deny_in
       deny_out     = local.deny_out
-    }
+    })
     runners = {
       recovery          = merge(local.allow, { priority = 100, destination_ports = ["22", "6443"], sources = [local.vpn_cidr], destination = local.runner_ip })
       dns_out           = merge(local.allow, { priority = 100, direction = "Outbound", protocol = "*", destination_ports = ["53"], destination = local.nva_ip })

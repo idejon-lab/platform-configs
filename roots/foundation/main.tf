@@ -7,7 +7,7 @@ locals {
       repo    = "https://github.com/idejon-lab/platform-configs", owner = "idejon", operating_model = "on-demand"
     })
   }
-  # A single management VNet avoids unnecessary peering and per-spoke appliances.
+  # One management VNet holds the appliance, the runner and the private endpoints.
   subnets = {
     hub_nva           = { name = "snet-nva", address_prefixes = ["10.64.0.0/24"] }
     runners           = { name = "snet-runners", address_prefixes = ["10.64.1.0/24"] }
@@ -87,6 +87,7 @@ module "nva" {
 
 # No route to the appliance is attached until actual in-guest services are ready.
 # This extension's reviewed script is run later by the approved Terraform apply.
+# It also installs the environment firewall rules, without replacing the VM.
 resource "azurerm_virtual_machine_extension" "nva_ready" {
   name                       = "foundation-nva-readiness"
   virtual_machine_id         = module.nva.id
@@ -95,7 +96,7 @@ resource "azurerm_virtual_machine_extension" "nva_ready" {
   type_handler_version       = "2.1"
   auto_upgrade_minor_version = false
   automatic_upgrade_enabled  = false
-  settings                   = jsonencode({ script = base64encode(file("${path.module}/templates/nva-ready.sh")) })
+  settings                   = jsonencode({ script = base64encode(local.nva_ready_script) })
   tags                       = local.context.tags
 }
 

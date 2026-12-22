@@ -5,7 +5,7 @@ locals {
     write_files = [
       { path = "/etc/sysctl.d/90-idejon-lab.conf", content = "net.ipv4.ip_forward=1\nnet.ipv4.conf.all.rp_filter=2\nnet.ipv4.conf.default.rp_filter=2\n" },
       { path = "/etc/dnsmasq.d/idejon-lab.conf", content = "listen-address=127.0.0.1,${local.nva_ip},172.30.240.1\nbind-dynamic\nno-resolv\nserver=168.63.129.16\n" },
-      { path = "/etc/nftables.conf", content = file("${path.module}/templates/nftables.tftpl") },
+      { path = "/etc/nftables.conf", content = templatefile("${path.module}/templates/nftables.tftpl", local.nva_firewall_base) },
       { path = "/usr/local/sbin/idejon-nva-init", permissions = "0700", content = templatefile("${path.module}/templates/nva-init.sh.tftpl", {
         server_address    = var.wireguard.server_address, client_address = var.wireguard.client_address,
         client_public_key = var.wireguard.client_public_key
@@ -13,6 +13,17 @@ locals {
     ]
     runcmd = [["/usr/local/sbin/idejon-nva-init"]]
   })}"
+  # The ruleset in custom data stays as first deployed: changing it would replace the NVA.
+  nva_firewall_base = { internal_cidr = "10.64.0.0/16", workload_cidrs = [] }
+  # The same template with the environment rules; the readiness extension installs it in place.
+  # With no environments it renders the custom-data ruleset again, which is the way back.
+  nva_firewall = { internal_cidr = length(local.environment_names) == 0 ? local.nva_firewall_base.internal_cidr : local.environment_pool, workload_cidrs = [for name in local.environment_names : local.environments[name].workloads_cidr] }
+  nva_ready_script = join("\n", [
+    file("${path.module}/templates/nva-ready.sh"),
+    templatefile("${path.module}/templates/nva-firewall.sh.tftpl", merge(local.nva_firewall, {
+      nftables = templatefile("${path.module}/templates/nftables.tftpl", local.nva_firewall)
+    }))
+  ])
   runner_cloud_init = "#cloud-config\n${yamlencode({
     # Run before package installation; forced routing is already attached.
     bootcmd        = [["sh", "-ec", "mkdir -p /etc/systemd/resolved.conf.d; printf '[Resolve]\\nDNS=${local.nva_ip}\\nFallbackDNS=\\nDomains=~.\\n' > /etc/systemd/resolved.conf.d/90-idejon-lab.conf; systemctl restart systemd-resolved"]]

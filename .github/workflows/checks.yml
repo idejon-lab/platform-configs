@@ -37,6 +37,7 @@ jobs:
           PY
       - run: terraform -chdir=roots/foundation init -backend=false -input=false -lockfile=readonly
       - run: terraform -chdir=roots/foundation validate -no-color
+      - run: terraform -chdir=roots/foundation test -no-color
 # No cloud login, OIDC permission, deployment environment, self-hosted runner,
 # privileged pull_request_target event or artifacts. Pinned public modules are
 # only initialized and validated, never planned or applied.
