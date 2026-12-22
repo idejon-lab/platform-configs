@@ -256,6 +256,63 @@ class RenderedCloudInit(unittest.TestCase):
         self.assertIn("python3 /usr/local/sbin/idejon-download-bundle.py", results[1]["extension"])
         self.assertIn("ConditionPathExists=!/var/lib/idejon-lab/enrollment.json", results[0]["custom_data"])
 
+    # SHA-256 of the custom data rendered by unmodified main (fixture above, runner_bootstrap null or enabled)
+    # and of the NVA custom data. Computed by rendering main's roots/foundation with this harness.
+    MAIN_RUNNER_CUSTOM_DATA_SHA256 = "e6355d4a56801a8fe7e93113e15fdad5d2de612975b9183b5c2f55f33bc51809"
+    MAIN_NVA_CUSTOM_DATA_SHA256 = "333c9b13a4c2daed2d1c785a1df9baf31877ffc7e9545631f19ae66862da9191"
+
+    def render(self, generation=None, enrollment=True):
+        values = fixture()
+        if not enrollment:
+            values["runner_bootstrap"] = None
+        if generation is not None:
+            values["runner_rebuild_generation"] = generation
+        self.write_fixture(values)
+        result = self.run_tf("console", "-var-file=fixture.tfvars.json", "-no-color",
+                             stdin='jsonencode({runner=local.runner_cloud_init,nva=local.nva_cloud_init})\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(json.loads(result.stdout))
+
+    @staticmethod
+    def digest(text):
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    def test_empty_generation_renders_main_runner_custom_data_byte_for_byte(self):
+        for enrollment in (False, True):
+            for generation in (None, ""):
+                with self.subTest(enrollment=enrollment, generation=generation):
+                    rendered = self.render(generation, enrollment)
+                    self.assertEqual(self.digest(rendered["runner"]), self.MAIN_RUNNER_CUSTOM_DATA_SHA256)
+                    self.assertNotIn("rebuild-generation", rendered["runner"])
+
+    def test_nva_custom_data_is_identical_for_every_generation(self):
+        for generation in (None, "", "drill-1", "drill-2", "a" * 32):
+            with self.subTest(generation=generation):
+                rendered = self.render(generation)
+                self.assertEqual(self.digest(rendered["nva"]), self.MAIN_NVA_CUSTOM_DATA_SHA256)
+
+    def test_non_empty_generation_changes_runner_custom_data_only(self):
+        default = self.render()["runner"]
+        one = self.render("drill-1")["runner"]
+        two = self.render("drill-2")["runner"]
+        self.assertNotEqual(one, default)
+        self.assertNotEqual(two, default)
+        self.assertNotEqual(one, two)
+        self.assertEqual(one.count("/etc/idejon-lab/rebuild-generation"), 1)
+        self.assertNotIn("/etc/idejon-lab/rebuild-generation", default)
+        self.assertIn("drill-1", one)
+        self.assertIn("drill-2", two)
+
+    def test_invalid_generation_is_rejected_at_plan(self):
+        for value in ("bad value", "x" * 33, "semi;colon"):
+            with self.subTest(value=value):
+                values = fixture()
+                values["runner_rebuild_generation"] = value
+                self.write_fixture(values)
+                result = self.run_tf("plan", "-refresh=false", "-input=false", "-no-color", "-var-file=fixture.tfvars.json")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Use up to 32 letters", result.stderr)
+
     def test_invalid_public_input_fails_without_azure(self):
         for update, expected in [(dict(connected_network_inventory_confirmed=False), "Confirm the address allocation"),
                                  (dict(k3s=dict(version="latest", sha256="a" * 64)), "exact K3s release")]:

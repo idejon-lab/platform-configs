@@ -18,7 +18,7 @@ locals {
     bootcmd        = [["sh", "-ec", "mkdir -p /etc/systemd/resolved.conf.d; printf '[Resolve]\\nDNS=${local.nva_ip}\\nFallbackDNS=\\nDomains=~.\\n' > /etc/systemd/resolved.conf.d/90-idejon-lab.conf; systemctl restart systemd-resolved"]]
     package_update = true
     packages       = ["curl", "ca-certificates", "python3"]
-    write_files = [
+    write_files = concat([
       { path = "/etc/rancher/k3s/config.yaml", permissions = "0600", content = yamlencode({
         "write-kubeconfig-mode" = "0600", "secrets-encryption" = true, "node-ip" = local.runner_ip,
         "advertise-address"     = local.runner_ip,
@@ -32,9 +32,13 @@ locals {
       }) },
       { path = "/etc/systemd/system/k3s.service", content = "[Unit]\nDescription=Dedicated development K3s server\nAfter=network-online.target\nWants=network-online.target\n[Service]\nType=notify\nExecStart=/usr/local/bin/k3s server\nKillMode=process\nDelegate=yes\nLimitNOFILE=1048576\nTasksMax=infinity\nRestart=always\nRestartSec=5\n[Install]\nWantedBy=multi-user.target\n" },
       { path = "/etc/systemd/system/idejon-runner-enrollment.service", content = "[Unit]\nDescription=One-shot ARC enrollment, zero job capacity\nAfter=k3s.service\nRequires=k3s.service\nConditionPathExists=!/var/lib/idejon-lab/enrollment.json\n[Service]\nType=oneshot\nUMask=0077\nExecStart=/opt/idejon-lab/bin/bootstrap-runner.sh /etc/idejon-lab/enrollment.json\nRemainAfterExit=yes\n[Install]\nWantedBy=multi-user.target\n" }
-    ]
+    ], local.runner_rebuild_files)
     runcmd = [["/usr/local/sbin/idejon-k3s-init"]]
   })}"
+  # Written only when a rebuild generation is set, so the empty default renders the same custom data as before.
+  runner_rebuild_files = var.runner_rebuild_generation == "" ? [] : [
+    { path = "/etc/idejon-lab/rebuild-generation", permissions = "0644", content = "${var.runner_rebuild_generation}\n" }
+  ]
   # Initial install is K3s-only. An update to this existing extension performs
   # explicit enrollment without replacing the VM or creating another handler.
   runner_ready_script = join("\n", [

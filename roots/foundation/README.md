@@ -131,6 +131,25 @@ The Linux VM module gains optional existing UAMIs and identity suppression while
 preserving its legacy default. The VNet module gains optional PE policy control;
 foundation enables NSG and route policies on the PE subnet.
 
+## Rebuilding the runner
+
+`runner_rebuild_generation` (optional, default empty) replaces only the runner VM when changed. The runner's custom data gains a root-owned `/etc/idejon-lab/rebuild-generation` file, and that change forces replacement of `module.runner`. The readiness extension and the runner's shutdown schedule reference the VM, so they are expected to follow it. The NVA, network and vault endpoint are not affected. With the empty default the runner's custom data is unchanged from earlier deployments. This procedure has NOT been exercised live.
+
+1. Set `runner_rebuild_generation` to a new value (up to 32 letters, digits, `.`, `_` or `-`) in the `FOUNDATION_TFVARS_JSON` secret.
+2. Run `plan`. Confirm the summary lists only runner addresses, and no `module.nva` address, before approving `apply`.
+3. Enrollment runs inside the recreated readiness extension. If `runner_bootstrap` is set, the same apply attempts
+   enrollment on the fresh host, so the administrator must make the temporary exact-version secret-read grant
+   (`platform-bootstrap` `grant.py`) before approving `apply` and revoke it afterwards (`revoke.py`). Without the grant
+   the extension is expected to fail. The alternative is two passes, as at first install: set `runner_bootstrap` to null
+   together with the new generation and apply; then grant, restore `runner_bootstrap`, apply again and revoke.
+4. The fresh host has zero runner capacity. From `runner-platform`, run `gate.py egress` if the pinned bundle was
+   built before the state egress exception (`runner-platform` #8), then `gate.py verify` and `gate.py open`, then the
+   acceptance workflow in `platform-execution`.
+
+Not known until it is tried: whether the provider replaces the VM on a custom data change as expected, whether the
+extension and shutdown schedule are replaced or only updated, and whether the scale set already registered with GitHub
+conflicts when the fresh host enrolls under the same name.
+
 ## Deliberate boundaries and deviations
 
 The original multi-VNet/shared-host idea is replaced with one isolated management
