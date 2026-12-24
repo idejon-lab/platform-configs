@@ -20,16 +20,24 @@ FOUNDATION_ENVIRONMENTS = {
     "foundation_plan": "foundation-plan",
     "approval_writer": "foundation-apply",
     "foundation_apply": "foundation-apply",
+    "session": "foundation-session",
 }
+# Environments that run with no reviewer. Both still require the main-only branch policy.
+UNREVIEWED_ENVIRONMENTS = ("foundation-plan", "foundation-session")
+# Azure Resource Manager error codes and action names are fixed public vocabulary; messages are not.
+ARM_CODE = re.compile(r"[A-Za-z]{3,64}\Z")
+ARM_ACTION = re.compile(r"'(Microsoft\.[A-Za-z.]+(?:/[A-Za-z]+)*/(?:read|write|delete|action))'")
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         raise Rejected("redirects are forbidden")
 
 class RemoteHTTPFailure(Rejected):
-    def __init__(self, status, safe_code=None):
+    def __init__(self, status, safe_code=None, arm_code=None, arm_actions=()):
         self.status = status
         self.safe_code = safe_code
+        self.arm_code = arm_code
+        self.arm_actions = arm_actions
         super().__init__("remote HTTP request rejected")
 
 _STAGE_MESSAGES = {
@@ -56,15 +64,21 @@ def request(url, *, headers=None, data=None, method=None):
         with urllib.request.build_opener(NoRedirect()).open(urllib.request.Request(url, headers=headers or {}, data=data, method=method), timeout=60) as response:
             return response.read()
     except urllib.error.HTTPError as error:
-        safe_code = None
+        safe_code, arm_code, arm_actions = None, None, ()
         try:
             response = json.loads(error.read())
             codes = response.get("error_codes", [])
             if isinstance(codes, list) and codes and str(codes[0]).isdigit():
                 safe_code = "AADSTS" + str(codes[0])
+            detail = response.get("error")
+            if isinstance(detail, dict):
+                if isinstance(detail.get("code"), str) and ARM_CODE.fullmatch(detail["code"]):
+                    arm_code = detail["code"]
+                # Only quoted action names: the scopes and principals in the same message stay private.
+                arm_actions = tuple(sorted(set(ARM_ACTION.findall(str(detail.get("message", ""))))))[:8]
         except Exception:
             pass
-        raise RemoteHTTPFailure(error.code, safe_code) from None
+        raise RemoteHTTPFailure(error.code, safe_code, arm_code, arm_actions) from None
     except (urllib.error.URLError, TimeoutError, OSError):
         raise Rejected("remote request rejected") from None
 
@@ -95,7 +109,7 @@ def verify_environment(name):
     if repo.get("private") is not False or repo.get("default_branch") != "main":
         raise Rejected("public approval repository policy mismatch")
     prefix = "/repos/idejon-lab/platform-configs/environments/" + name
-    validate_environment(github(prefix), github(prefix + "/deployment-branch-policies"), plan_only=name == "foundation-plan")
+    validate_environment(github(prefix), github(prefix + "/deployment-branch-policies"), plan_only=name in UNREVIEWED_ENVIRONMENTS)
 
 def trusted_context(repository):
     if os.environ.get("GITHUB_REPOSITORY") != repository or os.environ.get("GITHUB_REF") != "refs/heads/main" or os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch":
@@ -146,8 +160,11 @@ class Azure:
     def __init__(self, config, identity):
         self.config = config
         self.identity = identity
-        self.client = config["identities"][identity]["client_id"]
-        if not UUID.fullmatch(self.client):
+        # The session identity is recorded outside "identities" so that earlier receipts stay valid.
+        grants = config.get("session_grants")
+        record = (grants.get("identity") if isinstance(grants, dict) else None) if identity == "session" else config["identities"][identity]
+        self.client = record.get("client_id") if isinstance(record, dict) else None
+        if not isinstance(self.client, str) or not UUID.fullmatch(self.client):
             raise Rejected("identity not configured")
         self.tokens = {}
     def token(self, scope):

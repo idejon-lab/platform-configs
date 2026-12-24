@@ -1,0 +1,46 @@
+name: Session endpoints
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: "status: list. up: state endpoint. up-vault: state and vault endpoints. down: remove session endpoints."
+        required: true
+        type: choice
+        options:
+          - status
+          - up
+          - up-vault
+          - down
+  # Nightly removal, after the lab VMs deallocate at 06:00 UTC. Off until up and down are proven.
+  # schedule:
+  #   - cron: "20 6 * * *"
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: session-endpoints
+  cancel-in-progress: false
+jobs:
+  session:
+    if: github.repository == 'idejon-lab/platform-configs' && github.ref == 'refs/heads/main' && vars.PLATFORM_DEPLOYMENT_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    environment: foundation-session
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PLATFORM_DEPLOYMENT_ENABLED: ${{ vars.PLATFORM_DEPLOYMENT_ENABLED }}
+      BOOTSTRAP_RECEIPT_JSON: ${{ secrets.BOOTSTRAP_RECEIPT_JSON }}
+      # A scheduled run has no input and may only remove.
+      SESSION_OPERATION: ${{ github.event.inputs.operation || 'down' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: python3 scripts/session.py "$SESSION_OPERATION"
+# No reviewer. The session identity's roles cover private endpoints in the management resource
+# group, joining the private-endpoints subnet and the two private DNS zones, and approving
+# private endpoint connections on the vault and the state account. See platform-bootstrap.
