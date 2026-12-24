@@ -13,6 +13,7 @@ The management foundation is deployed through `foundation.yml`. Deployment stays
 - `checks.yml`: formatting, tests, and `terraform init -backend=false` plus `validate` against the pinned modules. No secrets, no OIDC.
 - `backend-smoke.yml`: manual. Creates, reads, leases and deletes a disposable probe blob beside the state.
 - `foundation.yml` (Terraform): manual, main only, one choice of operation.
+- `session.yml` (Session endpoints): manual, main only. Lists, creates or removes the session private endpoints. See [Session endpoints](#session-endpoints).
 
 | Operation | What runs |
 | --- | --- |
@@ -35,6 +36,26 @@ It then applies the saved plan file without replanning. A claim is final even if
 
 Public output is a status, a fixed code and a reason. See `docs/diagnostic-guide.md` for the encrypted detail.
 
+## Session endpoints
+
+The private endpoints to the environment state account and the seed vault are meant to exist only while the lab is in use. `scripts/session.py` creates and removes them through `session.yml`, as the `session` identity in the `foundation-session` environment. That environment has no reviewer. `platform-bootstrap` gives the identity two custom roles: one for private endpoints in the management resource group, and one to join the private-endpoints subnet and the two private DNS zones and to approve private endpoint connections on those two targets.
+
+| Operation | What it does |
+| --- | --- |
+| `status` | Lists every private endpoint in the management resource group and counts the connections on the vault and the state account. Writes nothing |
+| `up` | Creates the state endpoint at `10.64.2.5` with its DNS zone group |
+| `up-vault` | `up`, and also the vault endpoint at `10.64.2.4` |
+| `down` | Deletes every endpoint tagged `lifecycle = session`, and only those |
+
+- The script keeps no state. Every ID comes from the `session_grants` part of the bootstrap receipt, so `foundation-session` needs its own `BOOTSTRAP_RECEIPT_JSON` secret from a receipt that has it.
+- An endpoint that already matches its definition is left alone, so a second run changes nothing. One that differs is refused and left unchanged. Creation is sent with `If-None-Match: *`; whether Azure honours that for private endpoints is not confirmed.
+- Endpoints are created for automatic approval only. If Azure does not approve one at creation the run fails; nothing asks an administrator.
+- Every operation fails when the vault or the state account has a connection from anything but its own endpoint above. `up` writes nothing in that case; `down` removes the session endpoints first. The connections are read from the target itself; a vault that reports no list is taken to have none.
+- Public output names only these two endpoints and their two addresses; any other endpoint in the group is listed as `other`. A refused Azure call adds only the HTTP status, Azure's error code and the action names it quotes.
+- A scheduled run may only remove. The nightly schedule in `session.yml` is commented out until `up` and `down` have been run. GitHub disables schedules in a public repository after 60 days without activity, and keeps only the newest waiting run of a workflow, so `status` is the check that a removal happened.
+
+**Status: not yet run against Azure.** Both endpoints are still resources of `roots/foundation`, with manual approval and no session tag. Until a foundation change removes them, `up` refuses them and `down` leaves them.
+
 ## Importing existing resources
 
 There is no import operation. Add a reviewed `import {}` block to `roots/foundation`, run `apply`, and remove the block in a later change. This source is public, so build the `id` from variables or module outputs and never paste a literal Azure resource ID:
@@ -50,7 +71,7 @@ import {
 
 An administrator must independently review and execute the bootstrap workstream. No setup or cloud mutation happens when tests run.
 
-Configure these **public** repository environments: `foundation-plan` and `foundation-apply`. Both must have administrator bypass disabled and exactly one custom deployment policy `{name: main, type: branch}`; `foundation-apply` must also have exactly one required User reviewer `idejon` with `prevent_self_review=false`. The verifier reads those rules through GitHub's REST API and fails closed if missing, unreadable or different. Protect `main` and require the credential-free check; solo development approval is not independent dual control. An administrator who can rewrite repository protections, workflows or Azure access remains trusted.
+Configure these **public** repository environments: `foundation-plan` and `foundation-apply`. Both must have administrator bypass disabled and exactly one custom deployment policy `{name: main, type: branch}`; `foundation-apply` must also have exactly one required User reviewer `idejon` with `prevent_self_review=false`. `foundation-session` follows the same two rules as `foundation-plan` and has no reviewer. The verifier reads those rules through GitHub's REST API and fails closed if missing, unreadable or different. Protect `main` and require the credential-free check; solo development approval is not independent dual control. An administrator who can rewrite repository protections, workflows or Azure access remains trusted.
 
 **WireGuard source address.** Plans read the live `wireguard` rule on `nsg-<project>-hub-nva` and use its source in place of `wireguard.operator_public_cidrs` from `FOUNDATION_TFVARS_JSON`, so `lab-control.py refresh-ip` never needs a secret update. The job log says `operator_source=live-nsg-rule` (or `tfvars` on a first deploy, when the rule does not exist) and never prints the address. A live rule that is not an inbound UDP 51820 allow from specific IPv4 ranges (/24 or narrower) stops the plan. Apply uses the saved plan, so refresh the IP before planning, not between plan and apply.
 
@@ -63,6 +84,7 @@ Use these identity boundaries from the bootstrap RBAC design:
 | `foundation_plan` | Plan environment OIDC; target read/plan and state locking; create private plan artifacts |
 | `foundation_apply` | Apply environment OIDC; approved infrastructure scope, state locking, read plans and create consumption claims |
 | `private_executor` | Future private main-only OIDC; private target scope and consumption claims |
+| `session` | Session environment OIDC; private endpoints in the management resource group and approval of their connections to the vault and the state account. Recorded under `session_grants`, not `identities` |
 
 The receipt schema also carries `approval_writer` and an approvals container from an earlier design; this pipeline uses neither.
 
