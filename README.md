@@ -21,6 +21,8 @@ The management foundation is deployed through `foundation.yml`. Deployment stays
 | `apply` | `plan` job, then `apply` job after approval |
 | `destroy` | `plan` job with `terraform plan -destroy`, then `apply` job after approval |
 
+Before a `destroy`, or any change that replaces the private-endpoints subnet or either private DNS zone, run `down` in `session.yml` and confirm with `status` that no endpoint is left. Session endpoints are not in Terraform state; one that is still up holds an address in the subnet and a record in its zone, and the apply would fail part-way.
+
 The `plan` job runs in `foundation-plan`. It saves the plan in private blob storage, uploads an encrypted review and lists resource addresses and actions in the step summary. The `apply` job waits on the `foundation-apply` environment, which is the single human gate. Read the summary and the review before approving.
 
 Before applying, `apply` requires all of:
@@ -54,16 +56,18 @@ The private endpoints to the environment state account and the seed vault are me
 - Public output names only these two endpoints and their two addresses; any other endpoint in the group is listed as `other`. A refused Azure call adds only the HTTP status, Azure's error code and the action names it quotes.
 - A scheduled run may only remove. The nightly schedule in `session.yml` is commented out until `up` and `down` have been run. GitHub disables schedules in a public repository after 60 days without activity, and keeps only the newest waiting run of a workflow, so `status` is the check that a removal happened.
 
-**Status: not yet run against Azure.** Both endpoints are still resources of `roots/foundation`, with manual approval and no session tag. Until a foundation change removes them, `up` refuses them and `down` leaves them.
+**Status: `status` has run against Azure and passed; `up` and `down` have not run.** `roots/foundation` no longer defines the endpoints. The two it created earlier, with manual approval and no session tag, stay in Azure until that change is applied; until then `up` refuses them and `down` leaves them. Between that apply and the first `up` there is no private path to the environment state account, and its public network access is disabled, so nothing can reach it. After that apply, run `status` and confirm it lists no endpoint before the first `up`.
+
+The vault endpoint is needed for a first enrollment, a credential rotation and a runner rebuild: run `up-vault` first. Acceptance and every environment run need the state endpoint: run `up` first.
 
 ## Importing existing resources
 
-There is no import operation. Add a reviewed `import {}` block to `roots/foundation`, run `apply`, and remove the block in a later change. This source is public, so build the `id` from variables or module outputs and never paste a literal Azure resource ID:
+There is no import operation. Add a reviewed `import {}` block to `roots/foundation`, run `apply`, and remove the block in a later change. This source is public, so build the `id` from variables or module outputs and never paste a literal Azure resource ID. The block below shows the shape only; that zone is already in state:
 
 ```hcl
 import {
-  to = azurerm_private_endpoint.seed_vault
-  id = "${var.management_resource_group.id}/providers/Microsoft.Network/privateEndpoints/pe-${var.project}-seed-vault"
+  to = azurerm_private_dns_zone.blob
+  id = "${var.management_resource_group.id}/providers/Microsoft.Network/privateDnsZones/privatelink.blob.core.windows.net"
 }
 ```
 
@@ -92,7 +96,7 @@ The consumption container must have a **Locked** Azure time-based immutability p
 
 `modules.lock.json` must contain verified real `vMAJOR.MINOR.PATCH` tags plus their exact 40-character commits in the five individual public module repositories. CI fetches only those tags, verifies their commits and checks them out as siblings of `platform-configs`, which preserves the foundation root's tested local module source paths. It refuses pre-existing sibling directories. The module source syntax remains local until the independent modules have actual releases; this is an explicit temporary deviation from remote tag sources. After release, changing module source form requires a tested reviewed change.
 
-On first installation, omit `runner_bootstrap` or set it to `null`: Terraform creates K3s and private recovery without enrollment. After the administrator connects through WireGuard, approves private endpoint access and seeds the vault secret, a second reviewed saved-plan deployment updates the enrollment extension with an exact secret version and bundle; it must not replace the VM. `bootstrap_artifacts={account_name,container_name}` must match the receipt in both phases. A non-null `runner_bootstrap.config_json` must be serialized JSON matching the exact enrollment worker schema. The plan wrapper validates its identity/vault/GitHub/pool bindings, exact secret version, image digests and authenticated bundle URL/hash before Terraform runs. It contains identifiers/public configuration only, never the ARC App private key.
+On first installation, omit `runner_bootstrap` or set it to `null`: Terraform creates K3s and private recovery without enrollment. After the vault endpoint is up (`session.yml`, `up-vault`) and the administrator has connected through WireGuard and seeded the vault secret, a second reviewed saved-plan deployment updates the enrollment extension with an exact secret version and bundle; it must not replace the VM. `bootstrap_artifacts={account_name,container_name}` must match the receipt in both phases. A non-null `runner_bootstrap.config_json` must be serialized JSON matching the exact enrollment worker schema. The plan wrapper validates its identity/vault/GitHub/pool bindings, exact secret version, image digests and authenticated bundle URL/hash before Terraform runs. It contains identifiers/public configuration only, never the ARC App private key.
 
 The foundation provider lockfile must contain Linux runner checksums as well as developer checksums. Terraform initialization uses `-lockfile=readonly`; missing platform hashes must fail rather than silently update source. Terraform CLI and module lock bytes are bound into the approved toolchain digest.
 

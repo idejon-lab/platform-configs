@@ -11,7 +11,3 @@ output "runner" {
   value       = { id = module.runner.id, private_ip = local.runner_ip, k3s_api = "https://${local.runner_ip}:6443", enrollment_identity = var.enrollment_identity }
   depends_on  = [azurerm_virtual_machine_extension.k3s_ready]
 }
-output "seed_vault_private_endpoint_id" {
-  description = "Vault private connectivity only; no secret material is read by Terraform."
-  value       = azurerm_private_endpoint.seed_vault.id
-}

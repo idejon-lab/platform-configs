@@ -695,5 +695,57 @@ echo 'error: no matching resources found' >&2; exit 1
                 self.assertIn("FIXTURE-NODE-LIST", result.stderr)
 
 
+class SessionEndpoints(unittest.TestCase):
+    """The private endpoints belong to scripts/session.py. This root keeps only what they attach to."""
+    @classmethod
+    def setUpClass(cls):
+        cls.sources = {path.name: path.read_text() for path in ROOT.glob("*.tf")}
+        # Comments dropped, and runs of spaces collapsed so that fmt padding never decides a test.
+        cls.code = {name: "\n".join(re.sub(r" +", " ", line) for line in text.splitlines() if not line.lstrip().startswith("#"))
+                    for name, text in cls.sources.items()}
+
+    def test_no_private_endpoint_is_defined_or_referenced(self):
+        self.assertTrue({"main.tf", "environment_state.tf", "outputs.tf"} <= set(self.code))
+        for name, text in self.code.items():
+            with self.subTest(name=name):
+                self.assertNotIn("azurerm_private_endpoint", text)
+                self.assertNotIn("private_service_connection", text)
+                self.assertNotIn("is_manual_connection", text)
+
+    def test_no_output_names_an_endpoint(self):
+        outputs = re.findall(r'^output "([^"]+)"', self.code["outputs.tf"], re.M)
+        self.assertTrue({"network", "nva", "runner"} <= set(outputs))
+        for name in outputs:
+            self.assertNotRegex(name, "endpoint")
+
+    def test_the_runner_waits_for_routing_only(self):
+        runner = self.code["main.tf"].split('module "runner" {')[1].split("\n}\n")[0]
+        self.assertEqual(re.findall(r"depends_on = (\[.*\])", runner), ["[azurerm_subnet_route_table_association.runners]"])
+
+    def test_the_subnet_and_both_zones_the_session_grants_name_are_still_here(self):
+        main, state = self.code["main.tf"], self.code["environment_state.tf"]
+        self.assertIn('private_endpoints = { name = "snet-private-endpoints", address_prefixes = ["10.64.2.0/24"]', main)
+        vault_zone = main.split('module "vault_dns" {')[1].split("\n}\n")[0]
+        self.assertIn('zone_name = "privatelink.vaultcore.azure.net"', vault_zone)
+        self.assertIn("networks = { management = { id = module.network.id } }", vault_zone)
+        self.assertEqual(re.findall(r'^resource "([a-z_]+)" "([a-z_]+)"', state, re.M),
+                         [("azurerm_private_dns_zone", "blob"), ("azurerm_private_dns_zone_virtual_network_link", "blob")])
+        zone, link = state.split('resource "azurerm_private_dns_zone_virtual_network_link" "blob" {')
+        self.assertIn('name = "privatelink.blob.core.windows.net"', zone)
+        self.assertIn("private_dns_zone_name = azurerm_private_dns_zone.blob.name", link)
+        self.assertIn("virtual_network_id = module.network.id", link)
+        self.assertIn('resolution_policy = "NxDomainRedirect"', link)
+
+    def test_the_session_addresses_are_in_the_private_endpoints_subnet(self):
+        source = (ROOT.parents[1] / "scripts/session.py").read_text()
+        addresses = re.findall(r'"address": "([0-9.]+)"', source)
+        self.assertEqual(sorted(addresses), ["10.64.2.4", "10.64.2.5"])
+        subnet = ipaddress.ip_network("10.64.2.0/24")
+        # Azure keeps the first four addresses and the last one of every subnet.
+        usable = list(subnet.hosts())[3:]
+        for address in addresses:
+            self.assertIn(ipaddress.ip_address(address), usable)
+
+
 if __name__ == "__main__":
     unittest.main()

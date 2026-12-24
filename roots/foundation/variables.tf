@@ -144,7 +144,7 @@ variable "runner_bootstrap" {
 variable "runner_rebuild_generation" {
   type        = string
   default     = ""
-  description = "Optional label for a runner rebuild drill. Changing it replaces the runner VM (and resources that reference it, such as its readiness extension and shutdown schedule) and nothing else: NVA, network and vault endpoint are unchanged. Empty keeps the runner custom data identical to earlier deployments."
+  description = "Optional label for a runner rebuild drill. Changing it replaces the runner VM (and resources that reference it, such as its readiness extension and shutdown schedule) and nothing else: the NVA and the network are unchanged. The vault endpoint is a session resource and is not touched; an enrolling rebuild needs it up first. Empty keeps the runner custom data identical to earlier deployments."
   validation {
     condition     = can(regex("^[A-Za-z0-9._-]{0,32}$", var.runner_rebuild_generation))
     error_message = "Use up to 32 letters, digits, dots, underscores or hyphens, or leave it empty."
