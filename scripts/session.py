@@ -99,6 +99,9 @@ def layout(config):
         shape = GROUP + SHAPES[key].replace(".", r"\.").format(s=SEGMENT)
         if not isinstance(value, str) or not re.fullmatch(shape, value) or not value.startswith(prefix):
             raise Rejected("session target mismatch")
+    # Both targets are platform-bootstrap's and live in its resource group.
+    if ids["vault"].rsplit("/providers/", 1)[0] != ids["state"].rsplit("/providers/", 1)[0]:
+        raise Rejected("session target mismatch")
     # The subnet and the zones are the foundation's; the endpoints go beside them.
     if any(not ids[key].startswith(ids["management"] + "/providers/Microsoft.Network/") for key in ("subnet", "vault_dns_zone", "blob_dns_zone")):
         raise Rejected("session target mismatch")

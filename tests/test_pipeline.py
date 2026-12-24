@@ -22,7 +22,7 @@ PLAN_JSON = {"resource_changes": [
      "change": {"actions": ["delete", "create"], "after": {"secret": "private-value"}}},
     {"address": "azurerm_public_ip.wireguard", "change": {"actions": ["create"], "after": {"ip": "10.9.8.7"}}},
     {"address": 'module.nsg["hub_nva"].azurerm_network_security_group.this', "change": {"actions": ["delete"]}},
-    {"address": "azurerm_private_endpoint.seed_vault",
+    {"address": "azurerm_private_dns_zone.blob",
      "change": {"actions": ["no-op"], "importing": {"id": "/subscriptions/" + SUBSCRIPTION}}},
     {"address": "terraform_data.reviewed_inputs", "change": {"actions": ["no-op"]}},
 ]}
@@ -178,11 +178,11 @@ class PlanTests(Harness):
         self.assertIn("2 resource(s) will be deleted or replaced", self.summary)
         self.assertIn("| `module.runner.azurerm_linux_virtual_machine.this` | :warning: **REPLACE** |", self.summary)
         self.assertIn(":warning: **DELETE**", self.summary)
-        self.assertIn("| `azurerm_private_endpoint.seed_vault` | import |", self.summary)
+        self.assertIn("| `azurerm_private_dns_zone.blob` | import |", self.summary)
         self.assertNotIn("terraform_data.reviewed_inputs", self.summary)
         self.assertIn("`plan-review`", self.summary)
         self.assertIn("change=replace address=module.runner.azurerm_linux_virtual_machine.this\n", self.out)
-        self.assertIn("change=import address=azurerm_private_endpoint.seed_vault\n", self.out)
+        self.assertIn("change=import address=azurerm_private_dns_zone.blob\n", self.out)
         self.assertNotIn("address=terraform_data.reviewed_inputs", self.out)
 
     def test_addresses_that_look_private_are_redacted(self):

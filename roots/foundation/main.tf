@@ -139,24 +139,8 @@ module "vault_dns" {
   networks  = { management = { id = module.network.id } }
 }
 
-resource "azurerm_private_endpoint" "seed_vault" {
-  name                = "pe-${var.project}-seed-vault"
-  resource_group_name = local.context.resource_group_name
-  location            = local.context.location
-  subnet_id           = module.network.subnets.private_endpoints.id
-  private_service_connection {
-    name                           = "seed-vault"
-    private_connection_resource_id = var.bootstrap_vault.id
-    subresource_names              = ["vault"]
-    is_manual_connection           = true
-    request_message                = "idejon-lab private ARC enrollment; administrator approval required before vault access."
-  }
-  private_dns_zone_group {
-    name                 = "vault"
-    private_dns_zone_ids = [module.vault_dns.id]
-  }
-  tags = local.context.tags
-}
+# The vault's private endpoint is not a resource of this root. scripts/session.py creates it
+# on request (`up-vault`) and removes it afterwards; only the zone above stays.
 
 module "runner" {
   source                           = "../../../tf-module-linux-vm"
@@ -170,7 +154,7 @@ module "runner" {
   network                          = { subnet_id = module.network.subnets.runners.id, private_ip = local.runner_ip }
   identity_ids                     = [var.enrollment_identity.id]
   custom_data                      = local.runner_cloud_init
-  depends_on                       = [azurerm_subnet_route_table_association.runners, azurerm_private_endpoint.seed_vault]
+  depends_on                       = [azurerm_subnet_route_table_association.runners]
 }
 
 resource "azurerm_virtual_machine_extension" "k3s_ready" {

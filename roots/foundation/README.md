@@ -1,8 +1,8 @@
 # Management foundation
 
 This root composes a single management VNet, a WireGuard/DNS/SNAT appliance,
-a private dedicated amd64 K3s node, and a private endpoint for the existing ARC
-seed vault. It is an unreleased development proof, deployed through the
+a private dedicated amd64 K3s node, and the subnet and private DNS zones that the
+session private endpoints attach to. It is an unreleased development proof, deployed through the
 public pipeline. Single-node and single-appliance downtime are accepted.
 
 | Allocation | Address |
@@ -22,18 +22,28 @@ spending cap or continuous availability is provided. Register Microsoft.DevTestL
 before applying. See the workspace `bootstrap/lab-operations.md` for manual power
 controls, changing-IP recovery, publication boundaries and ARC App setup.
 
-## Environment state endpoint
+## Private endpoints
 
-A manual-approval private endpoint (`10.64.2.5`) and the `privatelink.blob.core.windows.net` zone reach
-the environment state account that `platform-bootstrap` creates in the bootstrap resource group. Run that
-bootstrap first. After the first apply, an administrator approves the endpoint connection. The zone link
-falls back to internet resolution for blob hosts that the zone does not list.
+This root defines no private endpoint. It keeps the `10.64.2.0/24` subnet, the
+`privatelink.vaultcore.azure.net` zone and the `privatelink.blob.core.windows.net` zone, each linked to the
+management VNet. The blob zone link falls back to internet resolution for blob hosts that the zone does not
+list.
 
-## dev01 connectivity (not applied)
+`scripts/session.py` creates the two endpoints in that subnet and removes them again: the environment state
+account at `10.64.2.5` on `up`, and the seed vault at `10.64.2.4` on `up-vault`. See "Session endpoints" in the
+repository README. While neither exists there is no private path to the state account or the vault. Both
+have public network access disabled (read from Azure on 24 December 2026), so nothing can reach them.
 
-**Status: on a local branch only. Not merged, not planned, not applied. Tested offline only.** It is step 2 of
-the workspace design `docs/dev01-connectivity-design.md`. Step 1, the peering role in `platform-bootstrap`,
-must be in place before this is applied, or the peering fails with an authorisation error.
+Session endpoints are not in this root's state. Before a destroy, or a change that replaces the subnet or
+either zone, run `down` and confirm with `status` that none is left.
+
+## dev01 connectivity (applied 22 December 2026)
+
+**Status: merged and applied on 22 December 2026. Traffic between dev01 and management has not been proven;
+there is no VM in dev01.** It is step 2 of the workspace design `docs/dev01-connectivity-design.md`. Step 1,
+the peering role in `platform-bootstrap`, had to be in place first, or the peering fails with an
+authorisation error. The approval notes below describe that apply and are kept for a re-apply or a back-out;
+they do not describe later changes to this root.
 
 It adds three things, all in the management resource group:
 
@@ -76,7 +86,7 @@ new ruleset had been loaded, so the file and the loaded ruleset agree. Only a su
 check of the loaded ruleset looks for the widened set, both drop policies and each environment's address in
 the forward and NAT chains; it does not compare every rule.
 
-**Before approving the apply**
+**Before approving that apply**
 
 - Both VMs must be running: the extension runs inside the NVA. Plan and apply on the same day, before the
   midnight shutdown.
@@ -128,17 +138,17 @@ that is set in `platform-execution`, not here.
    key through the Azure administrator recovery path; private keys never enter TF.
 4. A reviewed CustomScript extension waits for cloud-init and checks actual
    services, forwarding, NAT and the DNS proxy. Only then can Terraform attach
-   runner default routing to the NVA. The runner VM waits for routing and the
-   vault private endpoint resource to exist. That endpoint uses manual approval:
-   resource creation does not prove private connectivity is approved. No existing
-   private runner or ARC token is needed.
+   runner default routing to the NVA. The runner VM waits for routing. It no
+   longer waits for a vault endpoint: that is a session resource, so run `up-vault`
+   before a first enrollment or a runner rebuild. No existing private runner or
+   ARC token is needed.
 5. The node uses NVA DNS before package installation. A SHA-256-verified amd64 K3s
    binary runs with encrypted Kubernetes secrets and root-only kubeconfig.
    API access is limited to WireGuard by Azure NSG; loopback remains available for
    local kubectl. There is no public SSH/API endpoint.
 6. First install defaults to `runner_bootstrap = null`: K3s and private recovery
-   are built, with no ARC secret version needed. The administrator then approves
-   the PE, seeds the App secret through WireGuard, and explicitly grants the
+   are built, with no ARC secret version needed. With the vault endpoint up
+   (`up-vault`), the administrator seeds the App secret through WireGuard, and explicitly grants the
    enrollment UAMI exact-version vault read using the separate bootstrap script.
 7. A second reviewed public-runner plan supplies non-null `runner_bootstrap`.
    It updates the existing K3s CustomScript extension; VM custom_data is identical
@@ -200,8 +210,7 @@ put credentials in backend files, tfvars or command lines. Full plans, state,
 provider output and guest logs belong only in authenticated private storage.
 
 Outputs: `network` (VNet/subnets), `nva` (VM ID, private/public endpoint), `runner`
-(VM ID, private API and existing enrollment identity),
-`seed_vault_private_endpoint_id`. None contains secret values.
+(VM ID, private API and existing enrollment identity). None contains secret values.
 
 During development, local module sources point to sibling repositories three
 levels up. `modules.lock.json` pins the five foundation modules to existing
@@ -216,12 +225,14 @@ foundation enables NSG and route policies on the PE subnet.
 
 ## Rebuilding the runner
 
-`runner_rebuild_generation` (optional, default empty) replaces only the runner VM when changed. The runner's custom data gains a root-owned `/etc/idejon-lab/rebuild-generation` file, and that change forces replacement of `module.runner`. The readiness extension and the runner's shutdown schedule reference the VM, so they are expected to follow it. The NVA, network and vault endpoint are not affected. With the empty default the runner's custom data is unchanged from earlier deployments. This procedure has NOT been exercised live.
+`runner_rebuild_generation` (optional, default empty) replaces only the runner VM when changed. The runner's custom data gains a root-owned `/etc/idejon-lab/rebuild-generation` file, and that change forces replacement of `module.runner`. The readiness extension and the runner's shutdown schedule reference the VM, so they are expected to follow it. The NVA and the network are not affected. The vault endpoint is a session resource and is not touched. With the empty default the runner's custom data is unchanged from earlier deployments. This procedure has NOT been exercised live.
 
 1. Set `runner_rebuild_generation` to a new value (up to 32 letters, digits, `.`, `_` or `-`) in the `FOUNDATION_TFVARS_JSON` secret.
 2. Run `plan`. Confirm the summary lists only runner addresses, and no `module.nva` address, before approving `apply`.
 3. Enrollment runs inside the recreated readiness extension. If `runner_bootstrap` is set, the same apply attempts
-   enrollment on the fresh host, so the administrator must make the temporary exact-version secret-read grant
+   enrollment on the fresh host. The vault endpoint is a session resource and nothing here waits for it: run
+   `up-vault` in `session.yml` and confirm with `status` before approving `apply`, or the extension cannot reach
+   the vault. The administrator must also make the temporary exact-version secret-read grant
    (`platform-bootstrap` `grant.py`) before approving `apply` and revoke it afterwards (`revoke.py`). Without the grant
    the extension is expected to fail. The alternative is two passes, as at first install: set `runner_bootstrap` to null
    together with the new generation and apply; then grant, restore `runner_bootstrap`, apply again and revoke.
@@ -241,7 +252,7 @@ at this stage; the one peering is described under "dev01 connectivity" above. Ex
 milestones.
 
 Public runners use Azure ARM control-plane resources only in this root: VM/NIC,
-NSG, routes, DNS and private endpoint. There are no vault secret, Kubernetes,
+NSG, routes and DNS. There are no vault secret, Kubernetes,
 Helm or private storage data sources. Existing-vault public access policy is owned
 by administrator bootstrap; it must be closed before seeding credentials.
 

@@ -189,6 +189,7 @@ class ReceiptTests(unittest.TestCase):
             "subnet outside management": lambda r: r["session_grants"]["foundation_targets"]["private_endpoints_subnet"].update(id=SUBNET.replace(MGMT, BOOT)),
             "zone outside management": lambda r: r["session_grants"]["foundation_targets"]["vault_dns_zone"].update(id=BOOT + "/providers/Microsoft.Network/privateDnsZones/x"),
             "query in an id": lambda r: r["vault"].update(id=VAULT + "?x=1"),
+            "state account in another group": lambda r: r["environments"]["dev01"]["state"].update(storage_account_id=STATE.replace("rg-fixture-bootstrap", "rg-fixture-management")),
             "vault nested under a storage account": lambda r: r["vault"].update(id=STATE + "/providers/Microsoft.KeyVault/vaults/kv-fixture"),
             "state is a child resource": lambda r: r["environments"]["dev01"]["state"].update(storage_account_id=STATE + "/blobServices/default"),
             "zone is a link": lambda r: r["session_grants"]["foundation_targets"]["blob_dns_zone"].update(id=ZONES + "privatelink.blob.core.windows.net/virtualNetworkLinks/x"),
