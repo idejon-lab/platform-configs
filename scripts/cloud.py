@@ -60,9 +60,13 @@ class AzureTokenFailure(Rejected):
         return "azure-token-failure"
 
 def request(url, *, headers=None, data=None, method=None):
+    return exchange(url, headers=headers, data=data, method=method)[0]
+
+def exchange(url, *, headers=None, data=None, method=None):
+    """One request. Returns (body, response headers); the headers are for the caller, never for output."""
     try:
         with urllib.request.build_opener(NoRedirect()).open(urllib.request.Request(url, headers=headers or {}, data=data, method=method), timeout=60) as response:
-            return response.read()
+            return response.read(), response.headers
     except urllib.error.HTTPError as error:
         safe_code, arm_code, arm_actions = None, None, ()
         try:
