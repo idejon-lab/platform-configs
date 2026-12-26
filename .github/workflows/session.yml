@@ -11,9 +11,10 @@ on:
           - up
           - up-vault
           - down
-  # Nightly removal, after the lab VMs deallocate at 06:00 UTC. Off until up and down are proven.
-  # schedule:
-  #   - cron: "20 6 * * *"
+  # Nightly removal, after the lab VMs deallocate at 06:00 UTC. A scheduled run has no input,
+  # so it runs `down`, and session.py refuses anything else on a schedule.
+  schedule:
+    - cron: "20 6 * * *"
 permissions:
   contents: read
   actions: read
