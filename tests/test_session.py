@@ -1134,10 +1134,19 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.live.count("${{ github.event"), 1)
         self.assertEqual(tuple(re.findall(r"- (status|up|up-vault|down)\n", self.live)), session.COMMANDS)
 
-    def test_the_schedule_is_not_enabled_yet(self):
-        self.assertNotIn("schedule:", self.live)
-        self.assertNotIn("cron:", self.live)
-        self.assertIn('#   - cron: "20 6 * * *"', self.workflow)
+    def test_one_nightly_schedule_after_the_vm_shutdown_and_it_can_only_remove(self):
+        self.assertEqual(re.findall(r"^  (\w+):$", self.live.split("permissions:")[0], re.MULTILINE), ["workflow_dispatch", "schedule"])
+        self.assertEqual(re.findall(r'cron: "([^"]+)"', self.live), ["20 6 * * *"])
+        # A scheduled run has no inputs: the operation falls back to down and nothing else.
+        self.assertIn("SESSION_OPERATION: ${{ github.event.inputs.operation || 'down' }}", self.live)
+        self.assertIn('python3 scripts/session.py "$SESSION_OPERATION"', self.live)
+        for command in session.COMMANDS:
+            with self.subTest(command=command), patch.dict("os.environ", ENV | {"GITHUB_EVENT_NAME": "schedule"}, clear=True):
+                if command == "down":
+                    session.session_context(command)
+                else:
+                    with self.assertRaisesRegex(Rejected, "scheduled runs may only remove"):
+                        session.session_context(command)
 
     def test_one_run_at_a_time_and_never_cancelled(self):
         self.assertIn("concurrency:\n  group: session-endpoints\n  cancel-in-progress: false", self.live)
