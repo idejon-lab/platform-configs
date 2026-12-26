@@ -65,10 +65,12 @@ class FakeArm:
         self.interface_group = None      # set to put the interface in another resource group
         self.next_link = False
         self.refuse_delete = ()          # endpoint IDs whose delete Azure refuses
+        self.failing = 0                 # how many of the next endpoint creates Azure ends as Failed
+        self.failure_fields = {"azure_operation": "Failed", "azure_error_code": "InternalServerError"}
 
     @property
     def writes(self):
-        return [(method, resource) for method, resource in self.calls if method != "GET"]
+        return [(method, resource) for method, resource in self.calls if method not in ("GET", "OPERATION")]
 
     def get(self, resource, version):
         self.calls.append(("GET", resource))
@@ -82,15 +84,19 @@ class FakeArm:
 
     def put(self, resource, version, body):
         self.calls.append(("PUT", resource))
-        if resource in self.resources:   # If-None-Match: * on something that exists
-            return False
         stored = copy.deepcopy(body)
         stored["name"] = resource.rsplit("/", 1)[1]
         stored.setdefault("properties", {})["provisioningState"] = "Succeeded"
         if "/privateDnsZoneGroups/" not in resource:
+            if self.failing:
+                self.failing -= 1
+                stored["properties"]["provisioningState"] = "Failed"
             self.attach(resource, stored)
         self.resources[resource] = stored
-        return True
+
+    def failure(self, resource, sleep=None):
+        self.calls.append(("OPERATION", resource))
+        return dict(self.failure_fields)
 
     def attach(self, resource, stored, status=None):
         """Give an endpoint its interface and record its connection on the target."""
@@ -332,19 +338,197 @@ class UpTests(Fixture):
         self.assertEqual(failure.exception.fields["differs"], "interface-address")
         self.assertEqual([resource for method, resource in self.arm.calls if "rg-other" in resource], [])
 
-    def test_an_endpoint_that_appears_between_the_read_and_the_write_is_compared_not_claimed(self):
+    def test_a_failed_session_endpoint_is_replaced_once(self):
+        self.arm.failing = 1
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(session.SessionFailure):
+            session.run("up", False, self.arm, self.config, self.ids, no_wait(self.arm))
+        self.assertEqual(self.arm.resources[STATE_ENDPOINT]["properties"]["provisioningState"], "Failed")
+        self.arm.calls.clear()
+        fields, out = self.run_command("up")
+        self.assertEqual(self.arm.writes, [("DELETE", STATE_ENDPOINT), ("PUT", STATE_ENDPOINT), ("PUT", STATE_ENDPOINT + "/privateDnsZoneGroups/blob")])
+        self.assertEqual(fields["written"], "pe-idejon-lab-environment-state:failed-endpoint-delete,pe-idejon-lab-environment-state:endpoint,pe-idejon-lab-environment-state:zone-group")
+        self.assertIn("provisioning=Succeeded approval=automatic connection=Approved address=10.64.2.5", out)
+        self.assertEqual(len(self.arm.resources[STATE]["properties"]["privateEndpointConnections"]), 1)
+
+    def test_the_replacement_is_created_only_after_the_failed_endpoint_is_gone(self):
+        self.arm.failing = 1
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(session.SessionFailure):
+            session.run("up", False, self.arm, self.config, self.ids, no_wait(self.arm))
+        real_get, real_put, real_delete, pending = self.arm.get, self.arm.put, self.arm.delete, []
+        def delete(resource, version):       # Azure accepts the delete and finishes it a few reads later
+            self.arm.calls.append(("DELETE", resource))
+            pending.extend([resource] * 3)
+        def get(resource, version):
+            if resource in pending:
+                pending.remove(resource)
+                if resource not in pending:
+                    real_delete(resource, version)
+                    self.arm.calls.pop()
+            return real_get(resource, version)
+        def put(resource, version, body):
+            self.assertNotIn(STATE_ENDPOINT, pending)
+            real_put(resource, version, body)
+        self.arm.delete, self.arm.get, self.arm.put = delete, get, put
+        fields, _ = self.run_command("up")
+        self.assertEqual(fields["written"].split(",")[0], "pe-idejon-lab-environment-state:failed-endpoint-delete")
+        self.assertEqual(self.arm.resources[STATE_ENDPOINT]["properties"]["provisioningState"], "Succeeded")
+
+    def test_a_replacement_that_fails_too_stops_and_says_why(self):
+        self.arm.failing = 2
+        for _ in range(2):
+            self.arm.calls.clear()
+            with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(session.SessionFailure) as failure:
+                session.run("up", False, self.arm, self.config, self.ids, no_wait(self.arm))
+        self.assertEqual(str(failure.exception), "session endpoint failed to provision")
+        self.assertEqual(failure.exception.fields, {"azure_operation": "Failed", "azure_error_code": "InternalServerError"})
+        self.assertEqual(self.arm.writes, [("DELETE", STATE_ENDPOINT), ("PUT", STATE_ENDPOINT)])
+        self.assertIn("provisioning=Failed", out.getvalue())
+
+    def test_only_a_session_endpoint_is_ever_replaced(self):
+        self.arm.terraform_endpoint(STATE_ENDPOINT, STATE, "blob", "10.64.2.5")
+        for state in ("Failed", "Canceled", "Updating"):
+            self.arm.resources[STATE_ENDPOINT]["properties"]["provisioningState"] = state
+            self.arm.calls.clear()
+            with self.subTest(state=state), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(session.SessionFailure) as failure:
+                session.run("up", False, self.arm, self.config, self.ids, no_wait(self.arm))
+            self.assertEqual(str(failure.exception), "session endpoint differs from its definition")
+            self.assertEqual(self.arm.writes, [])
+
+    def test_a_session_endpoint_still_being_created_is_waited_for_not_replaced(self):
+        self.run_command("up")
+        self.arm.resources[STATE_ENDPOINT]["properties"]["provisioningState"] = "Updating"
+        self.arm.calls.clear()
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(session.SessionFailure, "did not finish in time"):
+            session.run("up", False, self.arm, self.config, self.ids, no_wait(self.arm))
+        self.assertEqual(self.arm.writes, [])
+
+    def fail_zone_groups(self, times):
+        real_put, left = self.arm.put, [times]
+        def put(resource, version, body):
+            real_put(resource, version, body)
+            if "/privateDnsZoneGroups/" in resource and left[0]:
+                left[0] -= 1
+                self.arm.resources[resource]["properties"]["provisioningState"] = "Failed"
+        self.arm.put = put
+
+    def test_a_failed_zone_group_is_reported_then_replaced_by_the_next_up(self):
+        group = STATE_ENDPOINT + "/privateDnsZoneGroups/blob"
+        self.fail_zone_groups(1)
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(session.SessionFailure) as failure:
+            session.run("up", False, self.arm, self.config, self.ids, no_wait(self.arm))
+        self.assertEqual((str(failure.exception), failure.exception.fields["azure_error_code"]), ("session endpoint failed to provision", "InternalServerError"))
+        self.assertEqual([call for call in self.arm.calls if call[0] == "OPERATION"], [("OPERATION", group)])
+        self.arm.calls.clear()
+        fields, _ = self.run_command("up")
+        self.assertEqual(self.arm.writes, [("DELETE", group), ("PUT", group)])
+        self.assertEqual(fields["written"], "pe-idejon-lab-environment-state:failed-zone-group-delete,pe-idejon-lab-environment-state:zone-group")
+        self.assertEqual(self.arm.resources[group]["properties"]["provisioningState"], "Succeeded")
+
+    def test_the_new_zone_group_is_written_only_after_the_failed_one_is_gone(self):
+        group = STATE_ENDPOINT + "/privateDnsZoneGroups/blob"
+        self.fail_zone_groups(1)
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(session.SessionFailure):
+            session.run("up", False, self.arm, self.config, self.ids, no_wait(self.arm))
+        real_get, real_put, real_delete, pending = self.arm.get, self.arm.put, self.arm.delete, []
+        def delete(resource, version):       # Azure accepts the delete and finishes it a few reads later
+            self.arm.calls.append(("DELETE", resource))
+            pending.extend([resource] * 3)
+        def get(resource, version):
+            if resource in pending:
+                pending.remove(resource)
+                if resource not in pending:
+                    real_delete(resource, version)
+                    self.arm.calls.pop()
+            return real_get(resource, version)
+        def put(resource, version, body):
+            self.assertNotIn(group, pending)
+            real_put(resource, version, body)
+        self.arm.delete, self.arm.get, self.arm.put = delete, get, put
+        self.run_command("up")
+        self.assertEqual(self.arm.resources[group]["properties"]["provisioningState"], "Succeeded")
+
+    def test_a_zone_group_that_fails_twice_stops_the_run(self):
+        self.fail_zone_groups(2)
+        for _ in range(2):
+            self.arm.calls.clear()
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(session.SessionFailure, "failed to provision"):
+                session.run("up", False, self.arm, self.config, self.ids, no_wait(self.arm))
+        group = STATE_ENDPOINT + "/privateDnsZoneGroups/blob"
+        self.assertEqual(self.arm.writes, [("DELETE", group), ("PUT", group)])
+
+    def test_an_existing_zone_group_must_read_succeeded(self):
+        self.run_command("up")
+        self.arm.resources[STATE_ENDPOINT + "/privateDnsZoneGroups/blob"]["properties"]["provisioningState"] = "Updating"
+        self.arm.calls.clear()
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(session.SessionFailure, "did not finish in time"):
+            session.run("up", False, self.arm, self.config, self.ids, no_wait(self.arm))
+        self.assertEqual(self.arm.writes, [])
+
+    def test_up_vault_replaces_a_failed_vault_endpoint_and_leaves_the_good_one(self):
+        self.run_command("up")
+        self.arm.failing = 1
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(session.SessionFailure):
+            session.run("up", True, self.arm, self.config, self.ids, no_wait(self.arm))
+        self.arm.calls.clear()
+        fields, _ = self.run_command("up", vault=True)
+        self.assertEqual(self.arm.writes, [("DELETE", VAULT_ENDPOINT), ("PUT", VAULT_ENDPOINT), ("PUT", VAULT_ENDPOINT + "/privateDnsZoneGroups/vault")])
+        self.assertEqual(fields["session_endpoints"], 2)
+
+    def test_nothing_is_created_when_the_failed_endpoint_cannot_be_removed(self):
+        self.arm.failing = 1
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(session.SessionFailure):
+            session.run("up", False, self.arm, self.config, self.ids, no_wait(self.arm))
+        self.arm.refuse_delete = (STATE_ENDPOINT,)
+        self.arm.calls.clear()
+        with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(RemoteHTTPFailure):
+            session.run("up", False, self.arm, self.config, self.ids, no_wait(self.arm))
+        self.assertEqual(self.arm.writes, [("DELETE", STATE_ENDPOINT)])
+        self.assertNotIn("wrote=", out.getvalue())
+        # Azure accepts the delete but never finishes it: the delete is shown, and still nothing is created.
+        self.arm.refuse_delete = ()
+        self.arm.delete = lambda resource, version: self.arm.calls.append(("DELETE", resource))
+        self.arm.calls.clear()
+        with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaisesRegex(session.SessionFailure, "did not finish in time"):
+            session.run("up", False, self.arm, self.config, self.ids, no_wait(self.arm))
+        self.assertEqual(self.arm.writes, [("DELETE", STATE_ENDPOINT)])
+        self.assertIn("wrote=pe-idejon-lab-environment-state:failed-endpoint-delete\n", out.getvalue())
+
+    def test_a_failed_session_endpoint_that_also_differs_is_replaced_by_the_defined_one(self):
+        self.arm.failing = 1
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(session.SessionFailure):
+            session.run("up", False, self.arm, self.config, self.ids, no_wait(self.arm))
+        self.arm.resources[STATE_ENDPOINT]["properties"]["subnet"]["id"] = SUBNET + "-other"
+        self.run_command("up")
+        self.assertEqual(self.arm.resources[STATE_ENDPOINT]["properties"]["subnet"]["id"], SUBNET)
+
+    def test_a_session_endpoint_mid_creation_is_not_refused_for_what_azure_fills_in_late(self):
+        self.run_command("up")
+        stored = self.arm.resources[STATE_ENDPOINT]["properties"]
+        late = {"ipConfigurations": stored.pop("ipConfigurations"), "provisioningState": "Succeeded"}
+        stored["provisioningState"] = "Updating"
+        real_get, reads = self.arm.get, [0]
+        def get(resource, version):
+            if resource == STATE_ENDPOINT:
+                reads[0] += 1
+                if reads[0] == 3:
+                    stored.update(late)
+            return real_get(resource, version)
+        self.arm.get = get
+        fields, _ = self.run_command("up")
+        self.assertEqual(fields["written"], "nothing")
+
+    def test_an_endpoint_created_between_the_read_and_the_write_is_overwritten_and_becomes_a_session_endpoint(self):
+        # Known and documented: there is no precondition on the write, so the session workflow's
+        # one-run-at-a-time rule is the only guard, and it covers this workflow alone.
         real_get = self.arm.get
         def get(resource, version):
             found = real_get(resource, version)
-            if resource == STATE_ENDPOINT and found is None:   # Terraform creates it just after this read
+            if resource == STATE_ENDPOINT and found is None:
                 self.arm.terraform_endpoint(STATE_ENDPOINT, STATE, "blob", "10.64.2.5")
             return found
         self.arm.get = get
-        with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(session.SessionFailure) as failure:
-            session.run("up", False, self.arm, self.config, self.ids, no_wait(self.arm))
-        self.assertEqual(failure.exception.fields["differs"], "approval,tag,target")
-        self.assertNotIn("wrote=", out.getvalue())
-        self.assertEqual(self.arm.resources[STATE_ENDPOINT]["tags"], {"managed_by": "terraform"})
+        self.run_command("up")
+        self.assertEqual(self.arm.resources[STATE_ENDPOINT]["tags"]["lifecycle"], "session")
 
     def test_a_failed_up_still_shows_what_it_wrote_and_what_exists(self):
         self.arm.approval = "Pending"
@@ -551,6 +735,9 @@ class SettleTests(unittest.TestCase):
         def get(self, resource, version):
             self.reads += 1
             return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        def failure(self, resource, sleep):
+            sleep(0)   # the caller's sleep, never the real one
+            return {"azure_error_code": "Fixture", "asked_about": resource}
 
     def settle(self, answers, gone=False, ticks=None):
         arm, naps = self.Scripted(answers), []
@@ -567,8 +754,9 @@ class SettleTests(unittest.TestCase):
 
     def test_failed_and_canceled_stop_at_once(self):
         for value in ("Failed", "Canceled"):
-            with self.subTest(value=value), self.assertRaisesRegex(session.SessionFailure, "failed to provision"):
+            with self.subTest(value=value), self.assertRaisesRegex(session.SessionFailure, "failed to provision") as failure:
                 self.settle([self.state("Updating"), self.state(value)])
+            self.assertEqual(failure.exception.fields, {"azure_error_code": "Fixture", "asked_about": STATE_ENDPOINT})
 
     def test_waits_until_gone(self):
         result, reads, _ = self.settle([self.state("Deleting"), self.state("Deleting"), None], gone=True)
@@ -591,50 +779,130 @@ class ArmTests(unittest.TestCase):
     def test_calls_stay_inside_the_subscription_and_on_resource_paths(self):
         for resource in ("https://example.invalid/x", STATE_ENDPOINT + "?api-version=1", STATE_ENDPOINT + "/../x", None,
                          STATE_ENDPOINT.replace("22222222", "99999999"), "/subscriptions", STATE_ENDPOINT + "#x", STATE_ENDPOINT + " "):
-            with self.subTest(resource=resource), patch("session.request") as request, self.assertRaisesRegex(Rejected, "unexpected resource path"):
+            with self.subTest(resource=resource), patch("session.exchange") as request, self.assertRaisesRegex(Rejected, "unexpected resource path"):
                 self.arm().get(resource, "2023-11-01")
             request.assert_not_called()
 
-    def test_put_is_create_only_json_to_resource_manager(self):
-        with patch("session.request", return_value=b'{"name":"x"}') as request:
-            self.assertIs(self.arm().put(STATE_ENDPOINT, "2023-11-01", {"location": "x"}), True)
-        args, kw = request.call_args
+    def test_put_is_json_to_resource_manager_without_a_precondition(self):
+        with patch("session.exchange", return_value=(b'{"name":"x"}', {})) as exchange:
+            self.assertIsNone(self.arm().put(STATE_ENDPOINT, "2023-11-01", {"location": "x"}))
+        args, kw = exchange.call_args
         self.assertEqual(args[0], "https://management.azure.com" + STATE_ENDPOINT + "?api-version=2023-11-01")
-        self.assertEqual((kw["method"], json.loads(kw["data"]), kw["headers"]["Content-Type"]), ("PUT", {"location": "x"}, "application/json"))
-        self.assertEqual(kw["headers"]["If-None-Match"], "*")
-        with patch("session.request", side_effect=RemoteHTTPFailure(412)):
-            self.assertIs(self.arm().put(STATE_ENDPOINT, "v", {}), False)
-        with patch("session.request", side_effect=RemoteHTTPFailure(409)), self.assertRaises(RemoteHTTPFailure):
-            self.arm().put(STATE_ENDPOINT, "v", {})
+        self.assertEqual((kw["method"], json.loads(kw["data"])), ("PUT", {"location": "x"}))
+        self.assertEqual(kw["headers"], {"Authorization": "Bearer fixture-token", "Content-Type": "application/json"})
+        for status in (409, 412):
+            with patch("session.exchange", side_effect=RemoteHTTPFailure(status)), self.assertRaises(RemoteHTTPFailure):
+                self.arm().put(STATE_ENDPOINT, "v", {})
+
+    OPERATION = "https://management.azure.com" + SUB + "/providers/Microsoft.Network/locations/northcentralus/operations/33333333-3333-3333-3333-333333333333?api-version=2023-11-01&t=638&c=MIIH%2Bx&s=a-b_c&h=d"
+
+    def failure(self, header, *answers):
+        """What `failure` reports after a PUT answered with `header`, when the operation then answers `answers`."""
+        arm, self.naps = self.arm(), []
+        replies = [(b"{}", {"Azure-AsyncOperation": header} if header is not None else {})] + list(answers)
+        with patch("session.exchange", side_effect=replies) as exchange:
+            arm.put(STATE_ENDPOINT, "v", {})
+            return arm.failure(STATE_ENDPOINT, self.naps.append), exchange.call_args_list[1:]
+
+    def test_a_failed_write_reports_azures_codes_and_never_its_message(self):
+        body = {"status": "Failed", "error": {"code": "PrivateEndpointFailed", "message": "private " + STATE, "details": [
+            {"code": "InnerB", "message": STATE}, {"code": "InnerA"}, {"code": "has space " + SUB}, {"code": 5}, "x", {"code": "InnerA"}]}}
+        fields, calls = self.failure(self.OPERATION, (json.dumps(body).encode(), {}))
+        self.assertEqual(fields, {"azure_operation": "Failed", "azure_error_code": "PrivateEndpointFailed", "azure_detail_codes": "InnerA,InnerB"})
+        self.assertEqual(len(calls), 1)
+        self.assertEqual((calls[0].args[0], calls[0].kwargs), (self.OPERATION, {"headers": {"Authorization": "Bearer fixture-token"}}))
+        self.assertIsNone(PRIVATE.search(" ".join(fields.values())))
+
+    def test_each_resource_is_asked_about_its_own_last_write(self):
+        arm, group = self.arm(), STATE_ENDPOINT + "/privateDnsZoneGroups/blob"
+        first, second, third = (self.OPERATION.replace("33333333", digit * 8) for digit in "456")
+        replies = [(b"{}", {"Azure-AsyncOperation": first}), (b"{}", {"Azure-AsyncOperation": second}), (b"{}", {"Azure-AsyncOperation": third}),
+                   (b'{"status":"Failed"}', {}), (b'{"status":"Failed"}', {})]
+        with patch("session.exchange", side_effect=replies) as exchange:
+            arm.put(STATE_ENDPOINT, "v", {})
+            arm.put(group, "v", {})
+            arm.put(STATE_ENDPOINT, "v", {})
+            arm.failure(group)
+            arm.failure(STATE_ENDPOINT)
+        self.assertEqual([call.args[0] for call in exchange.call_args_list[3:]], [second, third])
+
+    def test_an_operation_without_a_usable_error_reports_only_its_state(self):
+        for body, expected in ((b'{"status":"Failed"}', {"azure_operation": "Failed"}),
+                               (b'{"status":"Failed","error":{"code":"not a code!","details":"x"}}', {"azure_operation": "Failed"}),
+                               (b'{"status":"Canceled","error":["x"]}', {"azure_operation": "Canceled"}),
+                               (b'{"status":"Succeeded"}', {"azure_operation": "Succeeded"})):
+            with self.subTest(body=body):
+                self.assertEqual(self.failure(self.OPERATION, (body, {}))[0], expected)
+                self.assertEqual(self.naps, [])
+        for answer in (Rejected("remote request rejected"), (b"not json", {}), (b"[]", {}), (b"null", {})):
+            with self.subTest(answer=answer):
+                self.assertEqual(self.failure(self.OPERATION, answer)[0], {"azure_operation": "unreadable"})
+        self.assertEqual(self.failure(self.OPERATION, RemoteHTTPFailure(403))[0], {"azure_operation": "unreadable", "azure_operation_http_status": 403})
+
+    def test_an_unfinished_operation_is_read_again_a_few_times(self):
+        running, failed = (b'{"status":"InProgress"}', {}), (b'{"status":"Failed","error":{"code":"Late"}}', {})
+        fields, calls = self.failure(self.OPERATION, running, failed)
+        self.assertEqual((fields, len(calls), self.naps), ({"azure_operation": "Failed", "azure_error_code": "Late"}, 2, [5]))
+        fields, calls = self.failure(self.OPERATION, running, (b'{"status":"In Progress " }', {}), running, failed)
+        self.assertEqual((fields, len(calls), self.naps), ({"azure_operation": "InProgress"}, 3, [5, 5]))
+        fields, calls = self.failure(self.OPERATION, running, RemoteHTTPFailure(429))
+        self.assertEqual(fields, {"azure_operation": "unreadable", "azure_operation_http_status": 429})
+
+    def test_a_real_write_is_followed_to_its_operation_through_settle(self):
+        from email.message import Message
+        headers = Message()
+        headers["azure-asyncoperation"] = self.OPERATION     # real response headers are read without regard to case
+        failed_endpoint = json.dumps({"properties": {"provisioningState": "Failed"}}).encode()
+        operation = json.dumps({"status": "Failed", "error": {"code": "PrivateEndpointFailed", "message": STATE}}).encode()
+        arm = self.arm()
+        with patch("session.exchange", side_effect=[(b"{}", headers), (failed_endpoint, {}), (operation, {})]) as exchange:
+            arm.put(STATE_ENDPOINT, "v", {})
+            with self.assertRaises(session.SessionFailure) as failure:
+                session.settle(arm, STATE_ENDPOINT, "v", sleep=lambda seconds: None, clock=ticking())
+        self.assertEqual(failure.exception.fields, {"azure_operation": "Failed", "azure_error_code": "PrivateEndpointFailed"})
+        self.assertEqual(exchange.call_args_list[2].args[0], self.OPERATION)
+
+    def test_the_token_only_goes_to_an_operation_of_this_subscription_on_resource_manager(self):
+        good = self.OPERATION
+        self.assertEqual(self.failure(None), ({"azure_operation": "noheader"}, []))
+        self.assertEqual(self.arm().failure(STATE_ENDPOINT), {"azure_operation": "noheader"})
+        for header in (5, "", good.replace("https://", "http://"), good.replace("Network", "Networ\u212a"), good.replace("subscriptions", "\u017fubscriptions"), good.replace("management.azure.com", "management.azure.com.example.invalid"),
+                       good.replace("management.azure.com/", "example.invalid/"), good.replace("22222222", "99999999"),
+                       good.replace("Microsoft.Network", "Microsoft.Other"), good.replace("/operations/", "/operations/../"),
+                       good + "#x", good + " ", good + "\nx", good.split("?")[0], good.replace("?", "/x?"), "https://management.azure.com@example.invalid/" + good.split(".com/")[1]):
+            with self.subTest(header=header):
+                fields, calls = self.failure(header)
+                self.assertEqual((fields, calls), ({"azure_operation": "unrecognised"}, []))
+        self.assertEqual(self.failure(good.replace("/subscriptions/", "/SUBSCRIPTIONS/"), (b'{"status":"Failed"}', {}))[0], {"azure_operation": "Failed"})
 
     def test_writes_only_go_below_the_endpoint_collection(self):
         interface = STATE_ENDPOINT.replace("/privateEndpoints/", "/networkInterfaces/")
         for resource in (VAULT, STATE, SUBNET, MGMT, ENDPOINTS, interface, ENDPOINTS + "-other/x", ENDPOINTS.replace("rg-fixture-management", "rg-other") + "/x"):
             for write in (lambda arm: arm.put(resource, "v", {}), lambda arm: arm.delete(resource, "v")):
-                with self.subTest(resource=resource), patch("session.request") as request, self.assertRaisesRegex(Rejected, "unexpected resource path"):
+                with self.subTest(resource=resource), patch("session.exchange") as request, self.assertRaisesRegex(Rejected, "unexpected resource path"):
                     write(self.arm())
                 request.assert_not_called()
-        with patch("session.request", return_value=b"") as request:
+        with patch("session.exchange", return_value=(b"", {})) as request:
             self.arm().delete(STATE_ENDPOINT, "v")
             self.arm().put(STATE_ENDPOINT + "/privateDnsZoneGroups/blob", "v", {})
         self.assertEqual([call.kwargs["method"] for call in request.call_args_list], ["DELETE", "PUT"])
-        with patch("session.request", return_value=b"{}"):
+        with patch("session.exchange", return_value=(b"{}", {})):
             self.assertEqual(self.arm().get(VAULT, "v"), {})
 
     def test_absent_is_none_and_other_failures_are_not(self):
-        with patch("session.request", side_effect=RemoteHTTPFailure(404)):
+        with patch("session.exchange", side_effect=RemoteHTTPFailure(404)):
             self.assertIsNone(self.arm().get(STATE_ENDPOINT, "v"))
             self.arm().delete(STATE_ENDPOINT, "v")
-        with patch("session.request", side_effect=RemoteHTTPFailure(403)):
+        with patch("session.exchange", side_effect=RemoteHTTPFailure(403)):
             for call in (lambda: self.arm().get(STATE_ENDPOINT, "v"), lambda: self.arm().delete(STATE_ENDPOINT, "v")):
                 with self.assertRaises(RemoteHTTPFailure):
                     call()
 
     def test_a_paged_or_malformed_list_is_refused(self):
         for body in (b'{"value":[],"nextLink":"https://management.azure.com/next"}', b'{}', b'{"value":{}}', b'[]', b'{"value":["x"]}', b'{"value":[null]}'):
-            with self.subTest(body=body), patch("session.request", return_value=body), self.assertRaisesRegex(Rejected, "listing is incomplete"):
+            with self.subTest(body=body), patch("session.exchange", return_value=(body, {})), self.assertRaisesRegex(Rejected, "listing is incomplete"):
                 self.arm().list(ENDPOINTS, "v")
-        with patch("session.request", return_value=b'{"value":[{"name":"a"}]}'):
+        with patch("session.exchange", return_value=(b'{"value":[{"name":"a"}]}', {})):
             self.assertEqual(self.arm().list(ENDPOINTS, "v"), [{"name": "a"}])
 
 
@@ -737,6 +1005,17 @@ class MainTests(unittest.TestCase):
         self.assertIn("code=foreign-connection\nforeign_state=0\nforeign_vault=1\nstage=status\n", out)
         self.assertIsNone(PRIVATE.search(out), out)
 
+    def test_a_failed_provisioning_prints_azures_codes(self):
+        arm = FakeArm()
+        arm.failing = 1
+        arm.failure_fields = {"azure_operation": "Failed", "azure_error_code": "PrivateEndpointFailed", "azure_detail_codes": "InnerA,InnerB"}
+        code, out, _ = self.main(["up"], arm=arm)
+        self.assertEqual(code, 1)
+        self.assertIn("wrote=pe-idejon-lab-environment-state:endpoint\n", out)
+        self.assertTrue(out.endswith("status=rejected\nazure_detail_codes=InnerA,InnerB\nazure_error_code=PrivateEndpointFailed\nazure_operation=Failed\n"
+                                     "code=provisioning-failed\nstage=up\n"), out)
+        self.assertIsNone(PRIVATE.search(out), out)
+
     def test_an_unexpected_error_is_unknown_and_silent(self):
         def explode():
             raise RuntimeError("private detail " + SUB)
@@ -792,6 +1071,22 @@ class CloudTests(unittest.TestCase):
                 validate_environment(info | change, main_only, plan_only=True)
         with self.assertRaises(Rejected):
             validate_environment(info, {"branch_policies": []}, plan_only=True)
+
+    def test_exchange_returns_the_response_headers_and_request_only_the_body(self):
+        class Response:
+            headers = {"Azure-AsyncOperation": "https://management.azure.com/x"}
+            def read(self):
+                return b"body"
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+        class Opener:
+            def open(self, *args, **kwargs):
+                return Response()
+        with patch("cloud.urllib.request.build_opener", return_value=Opener()):
+            self.assertEqual(cloud.exchange("https://management.azure.com/x"), (b"body", Response.headers))
+            self.assertEqual(cloud.request("https://management.azure.com/x"), b"body")
 
     def test_resource_manager_failures_keep_only_the_code_and_action_names(self):
         import urllib.error

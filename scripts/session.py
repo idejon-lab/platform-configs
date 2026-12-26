@@ -18,12 +18,15 @@ import re
 import sys
 import time
 from protocol import REASONS, REPOSITORY, Rejected, rejection_code
-from cloud import Azure, AzureTokenFailure, RemoteHTTPFailure, load_config, request, verify_environment
+from cloud import ARM_CODE, Azure, AzureTokenFailure, RemoteHTTPFailure, exchange, load_config, verify_environment
 
 ENVIRONMENT = "foundation-session"
 API = {"endpoint": "2023-11-01", "interface": "2023-11-01", "vault": "2023-07-01", "state": "2023-05-01"}
 TAG, TAG_VALUE = "lifecycle", "session"
 WAIT_SECONDS, POLL_SECONDS = 300, 5
+FAILED = ("Failed", "Canceled")   # provisioning states Azure does not leave by itself
+OPERATION_READS = 3               # how often a failed write's operation is read before reporting it unfinished
+IDENTITY = ("tag", "location", "subnet", "target")   # the differences that never depend on how far creation has got
 # The names are the ones the foundation used. The runner job network policy and the acceptance
 # checks name these addresses, so both are fixed here. `member` is the target's required member.
 ENDPOINTS = {
@@ -39,6 +42,9 @@ GROUP = r"/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9][A-Za-z0-9._
 ARM_ID = re.compile(GROUP + r"(?:/providers/[A-Za-z]+\.[A-Za-z.]+(?:/" + SEGMENT + r")+)?\Z")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}\Z")
 WORD = re.compile(r"[A-Za-z]{1,32}\Z")
+# Where Azure reports how a write ended: {s} is the receipt's subscription. The query is Azure's and is never printed.
+OPERATION = (r"https://management\.azure\.com/subscriptions/{s}/providers/Microsoft\.Network/locations/[A-Za-z0-9]{{3,40}}"
+             r"/operations/[0-9a-fA-F-]{{36}}\?[A-Za-z0-9._~%&=+-]{{1,4000}}\Z")
 # What each receipt ID must be, exactly: key -> the path after its resource group ({s} is one name).
 SHAPES = {"management": "", "vault": "/providers/Microsoft.KeyVault/vaults/{s}",
           "state": "/providers/Microsoft.Storage/storageAccounts/{s}",
@@ -61,7 +67,7 @@ SESSION_REASONS = {
     "session endpoint differs from its definition": ("endpoint-mismatch", "An endpoint with a session name exists but is not the defined one. It was left unchanged."),
     "session zone group differs from its definition": ("endpoint-mismatch", "An endpoint's DNS zone group is not the defined one. It was left unchanged."),
     "session endpoint was not approved at creation": ("not-approved", "Azure did not approve the endpoint when it was created. Run down to remove it."),
-    "session endpoint failed to provision": ("provisioning-failed", "Azure reported the endpoint as failed. Run down to remove it."),
+    "session endpoint failed to provision": ("provisioning-failed", "Azure reported the endpoint or its DNS zone group as failed after creating it. The next up replaces what failed; down removes the endpoint."),
     "session operation did not finish in time": ("timeout", "Azure did not finish within the wait. Run status, then repeat the command."),
     "connection from outside the lab found": ("foreign-connection", "The vault or the state account has a private endpoint connection that is not one of the lab's endpoints."),
 }
@@ -154,19 +160,27 @@ class Arm:
         self.azure = azure
         self.prefix = "/subscriptions/" + subscription_id + "/resourceGroups/"
         self.writable = writable + "/"
+        self.operation = re.compile(OPERATION.format(s=re.escape(subscription_id)), re.IGNORECASE | re.ASCII)
+        self.operations = {}   # resource ID -> where Azure reports the outcome of the last write to it
 
-    def call(self, method, resource, version, body=None, extra=None):
+    def authorization(self):
+        return {"Authorization": "Bearer " + self.azure.token("https://management.azure.com/.default")}
+
+    def send(self, method, resource, version, body=None):
+        """(parsed body, response headers) of one call."""
         if not isinstance(resource, str) or not ARM_ID.fullmatch(resource) or not resource.lower().startswith(self.prefix.lower()):
             raise Rejected("unexpected resource path")
         if method != "GET" and not resource.startswith(self.writable):
             raise Rejected("unexpected resource path")
-        headers = {"Authorization": "Bearer " + self.azure.token("https://management.azure.com/.default")} | (extra or {})
-        data = None
+        headers, data = self.authorization(), None
         if body is not None:
             headers["Content-Type"] = "application/json"
             data = json.dumps(body).encode()
-        raw = request("https://management.azure.com" + resource + "?api-version=" + version, headers=headers, data=data, method=method)
-        return json.loads(raw) if raw else {}
+        raw, answered = exchange("https://management.azure.com" + resource + "?api-version=" + version, headers=headers, data=data, method=method)
+        return (json.loads(raw) if raw else {}), answered
+
+    def call(self, method, resource, version, body=None):
+        return self.send(method, resource, version, body)[0]
 
     def get(self, resource, version):
         try:
@@ -184,14 +198,48 @@ class Arm:
         return page["value"]
 
     def put(self, resource, version, body):
-        """Create only. False means Azure says the resource already exists; the caller reads and compares it."""
-        try:
-            self.call("PUT", resource, version, body, {"If-None-Match": "*"})
-        except RemoteHTTPFailure as error:
-            if error.status != 412:
-                raise
-            return False
-        return True
+        """Create or replace: the caller reads first and only writes what is absent.
+
+        Sent without a precondition. `If-None-Match: *` was sent on the first real create, which
+        Azure accepted and then failed without an error; it is not known to be the cause.
+        """
+        _, answered = self.send("PUT", resource, version, body)
+        self.operations[resource] = answered.get("Azure-AsyncOperation") if answered is not None else None
+
+    def failure(self, resource, sleep=time.sleep):
+        """Public facts about how the last write to `resource` ended: Azure's error codes, never its message.
+
+        `azure_operation` is Azure's status word, or one of: `noheader` (Azure named no operation),
+        `unrecognised` (it named one this script will not call), `unreadable` (the read failed).
+        """
+        url = self.operations.get(resource)
+        if url is None:
+            return {"azure_operation": "noheader"}
+        if not isinstance(url, str) or not self.operation.fullmatch(url):
+            return {"azure_operation": "unrecognised"}
+        outcome = {}
+        for attempt in range(OPERATION_READS):
+            # The resource can read Failed a moment before its operation does.
+            if attempt:
+                sleep(POLL_SECONDS)
+            try:
+                outcome = json.loads(exchange(url, headers=self.authorization())[0])
+                error = outcome.get("error")
+            except RemoteHTTPFailure as refused:
+                return {"azure_operation": "unreadable", "azure_operation_http_status": refused.status}
+            except (ValueError, AttributeError):   # Rejected, and so every other request failure, is a ValueError
+                return {"azure_operation": "unreadable"}
+            if outcome.get("status") in FAILED + ("Succeeded",):
+                break
+        fields = {"azure_operation": word(outcome.get("status"))}
+        if isinstance(error, dict):
+            if isinstance(error.get("code"), str) and ARM_CODE.fullmatch(error["code"]):
+                fields["azure_error_code"] = error["code"]
+            details = error.get("details") if isinstance(error.get("details"), list) else []
+            codes = [item["code"] for item in details if isinstance(item, dict) and isinstance(item.get("code"), str) and ARM_CODE.fullmatch(item["code"])]
+            if codes:
+                fields["azure_detail_codes"] = ",".join(sorted(set(codes))[:5])
+        return fields
 
     def delete(self, resource, version):
         try:
@@ -213,8 +261,8 @@ def settle(arm, resource, version, *, gone=False, sleep=time.sleep, clock=time.m
             state = properties(current).get("provisioningState")
             if state == "Succeeded":
                 return current
-            if state in ("Failed", "Canceled"):
-                raise SessionFailure("session endpoint failed to provision")
+            if state in FAILED:
+                raise SessionFailure("session endpoint failed to provision", **arm.failure(resource, sleep))
         if clock() >= deadline:
             raise SessionFailure("session operation did not finish in time")
         sleep(POLL_SECONDS)
@@ -319,22 +367,46 @@ def wrote(written, name, part):
     print(f"wrote={name}:{part}")
 
 
+def failed(resource):
+    return resource is not None and properties(resource).get("provisioningState") in FAILED
+
+
 def ensure(arm, ids, want, wait, written):
-    """Create the endpoint and its zone group when absent; refuse one that differs."""
-    if arm.get(want["id"], API["endpoint"]) is None and arm.put(want["id"], API["endpoint"], want["body"]):
+    """Create the endpoint and its zone group when absent; refuse one that differs.
+
+    Azure does not repair what it left failed. A failed session endpoint, or a failed zone
+    group of the defined endpoint, is deleted and created again: once each per run, so if the
+    new one fails too the run stops and reports why.
+    """
+    current = arm.get(want["id"], API["endpoint"])
+    if failed(current) and tagged(current):   # `down` would delete this one too
+        arm.delete(want["id"], API["endpoint"])
+        wrote(written, want["name"], "failed-endpoint-delete")
+        wait(want["id"], API["endpoint"], gone=True)
+        current = None
+    if current is None:
+        arm.put(want["id"], API["endpoint"], want["body"])
         wrote(written, want["name"], "endpoint")
-    current = wait(want["id"], API["endpoint"])
-    differs = differences(current, want)
+    # An endpoint that is someone else's is refused before any wait, whatever state it is in.
+    differs = differences(current, want) if current is not None else []
+    if not any(name in IDENTITY for name in differs):
+        current = wait(want["id"], API["endpoint"])
+        differs = differences(current, want)
     if differs:
         raise SessionFailure("session endpoint differs from its definition", endpoint=want["name"], differs=",".join(differs))
     status = connection_status(current)
     if status != "Approved":
         raise SessionFailure("session endpoint was not approved at creation", endpoint=want["name"], connection=word(status))
     group = arm.get(want["zone_group"]["id"], API["endpoint"])
+    if failed(group):
+        arm.delete(want["zone_group"]["id"], API["endpoint"])
+        wrote(written, want["name"], "failed-zone-group-delete")
+        wait(want["zone_group"]["id"], API["endpoint"], gone=True)
+        group = None
     if group is None:
-        if arm.put(want["zone_group"]["id"], API["endpoint"], want["zone_group"]["body"]):
-            wrote(written, want["name"], "zone-group")
-        group = wait(want["zone_group"]["id"], API["endpoint"])
+        arm.put(want["zone_group"]["id"], API["endpoint"], want["zone_group"]["body"])
+        wrote(written, want["name"], "zone-group")
+    group = wait(want["zone_group"]["id"], API["endpoint"])   # an existing group must read Succeeded too
     zones = properties(group).get("privateDnsZoneConfigs") or []
     if len(zones) != 1 or not same(properties(zones[0]).get("privateDnsZoneId"), want["zone"]):
         raise SessionFailure("session zone group differs from its definition", endpoint=want["name"])
