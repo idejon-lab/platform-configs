@@ -34,6 +34,13 @@ account at `10.64.2.5` on `up`, and the seed vault at `10.64.2.4` on `up-vault`.
 repository README. While neither exists there is no private path to the state account or the vault. Both
 have public network access disabled (read from Azure on 24 December 2026), so nothing can reach them.
 
+`foundry_dns.tf` adds three more zones linked to the management VNet, for a Foundry resource's private endpoint:
+`privatelink.cognitiveservices.azure.com`, `privatelink.openai.azure.com` and
+`privatelink.services.ai.azure.com`. **Source only: not planned or applied.** The expected plan is six adds
+(three zones, three links) and no change or destroy. No Foundry resource or endpoint exists yet, and
+`scripts/session.py` does not create one yet. These links have no internet fallback, like the vault zone: a
+Foundry host that has a private endpoint elsewhere but no record here would not resolve from this network.
+
 Session endpoints are not in this root's state. Before a destroy, or a change that replaces the subnet or
 either zone, run `down` and confirm with `status` that none is left.
 
