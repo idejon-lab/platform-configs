@@ -736,6 +736,27 @@ class SessionEndpoints(unittest.TestCase):
         self.assertIn("virtual_network_id = module.network.id", link)
         self.assertIn('resolution_policy = "NxDomainRedirect"', link)
 
+    def test_the_three_foundry_zones_are_linked_to_the_management_network_and_nothing_else(self):
+        # platform-bootstrap grants the session identity a join on exactly these three, as `<key>_dns_zone`.
+        text = self.code["foundry_dns.tf"]
+        zones = dict(re.findall(r'^ ([a-z]+) = "([^"]+)"$', text.split("foundry_zones = {")[1].split("}")[0], re.M))
+        self.assertEqual(zones, {"cognitive": "privatelink.cognitiveservices.azure.com",
+                                 "openai": "privatelink.openai.azure.com",
+                                 "foundry": "privatelink.services.ai.azure.com"})
+        self.assertEqual(re.findall(r'^(resource|module|data|output|variable) "([^"]+)"', text, re.M), [("module", "foundry_dns")])
+        module = text.split('module "foundry_dns" {')[1].split("\n}\n")[0] + "\n"
+        self.assertEqual(sorted(line.strip() for line in module.splitlines() if line.strip() and line.strip() != "}"),
+                         sorted(["for_each = local.foundry_zones", 'source = "../../../tf-module-private-dns-zone"',
+                                 "context = local.context", "zone_name = each.value",
+                                 "networks = { management = { id = module.network.id } }"]))
+        # The zones exist once: no other file names them or the module.
+        for name, other in self.code.items():
+            if name != "foundry_dns.tf":
+                with self.subTest(name=name):
+                    self.assertNotIn("foundry", other)
+                    for zone in zones.values():
+                        self.assertNotIn(zone, other)
+
     def test_the_session_addresses_are_in_the_private_endpoints_subnet(self):
         source = (ROOT.parents[1] / "scripts/session.py").read_text()
         addresses = re.findall(r'"address": "([0-9.]+)"', source)

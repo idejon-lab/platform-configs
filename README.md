@@ -21,7 +21,7 @@ The management foundation is deployed through `foundation.yml`. Deployment stays
 | `apply` | `plan` job, then `apply` job after approval |
 | `destroy` | `plan` job with `terraform plan -destroy`, then `apply` job after approval |
 
-Before a `destroy`, or any change that replaces the private-endpoints subnet or either private DNS zone, run `down` in `session.yml` and confirm with `status` that no endpoint is left. Session endpoints are not in Terraform state; one that is still up holds an address in the subnet and a record in its zone, and the apply would fail part-way.
+Before a `destroy`, or any change that replaces the private-endpoints subnet or a private DNS zone that an endpoint uses, run `down` in `session.yml` and confirm with `status` that no endpoint is left. Session endpoints are not in Terraform state; one that is still up holds an address in the subnet and a record in its zone, and the apply would fail part-way.
 
 The `plan` job runs in `foundation-plan`. It saves the plan in private blob storage, uploads an encrypted review and lists resource addresses and actions in the step summary. The `apply` job waits on the `foundation-apply` environment, which is the single human gate. Read the summary and the review before approving.
 
