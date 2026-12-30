@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: "status: list. up: state endpoint. up-vault: state and vault endpoints. down: remove session endpoints."
+        description: "status: list. up: state and Foundry endpoints. up-vault: state and vault endpoints. down: remove session endpoints."
         required: true
         type: choice
         options:
@@ -43,5 +43,6 @@ jobs:
           persist-credentials: false
       - run: python3 scripts/session.py "$SESSION_OPERATION"
 # No reviewer. The session identity's roles cover private endpoints in the management resource
-# group, joining the private-endpoints subnet and the two private DNS zones, and approving
-# private endpoint connections on the vault and the state account. See platform-bootstrap.
+# group, joining the private-endpoints subnet and the private DNS zones, and approving private
+# endpoint connections on the vault, the state account and Foundry accounts in an environment
+# resource group. See platform-bootstrap.

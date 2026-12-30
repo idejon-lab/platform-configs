@@ -29,16 +29,18 @@ This root defines no private endpoint. It keeps the `10.64.2.0/24` subnet, the
 management VNet. The blob zone link falls back to internet resolution for blob hosts that the zone does not
 list.
 
-`scripts/session.py` creates the two endpoints in that subnet and removes them again: the environment state
-account at `10.64.2.5` on `up`, and the seed vault at `10.64.2.4` on `up-vault`. See "Session endpoints" in the
-repository README. While neither exists there is no private path to the state account or the vault. Both
-have public network access disabled (read from Azure on 24 December 2026), so nothing can reach them.
+`scripts/session.py` creates the endpoints in that subnet and removes them again: the environment state
+account at `10.64.2.5` on `up`, and the seed vault at `10.64.2.4` on `up-vault`. Its source also defines a
+Foundry endpoint at `10.64.2.6` to `10.64.2.8` on `up`, which has not run against Azure and is skipped until
+the Foundry account exists. See "Session endpoints" in the repository README. While no endpoint exists there is no private path to the state account, the vault or the Foundry account. The
+first two have public network access disabled (read from Azure on 24 December 2026), so nothing can reach them.
 
 `foundry_dns.tf` adds three more zones linked to the management VNet, for a Foundry resource's private endpoint:
 `privatelink.cognitiveservices.azure.com`, `privatelink.openai.azure.com` and
-`privatelink.services.ai.azure.com`. **Source only: not planned or applied.** The expected plan is six adds
-(three zones, three links) and no change or destroy. No Foundry resource or endpoint exists yet, and
-`scripts/session.py` does not create one yet. These links have no internet fallback, like the vault zone: a
+`privatelink.services.ai.azure.com`. Applied on 27 December 2026 (run 52142483330: six adds, three zones and
+three links, nothing else); a second apply the same day (run 52165901702) planned no change. Read from Azure
+afterwards: each zone has one link, to the management VNet, with registration off and no records. No Foundry
+resource or endpoint exists yet. These links have no internet fallback, like the vault zone: a
 Foundry host that has a private endpoint elsewhere but no record here would not resolve from this network.
 
 Session endpoints are not in this root's state. Before a destroy, or a change that replaces the subnet or

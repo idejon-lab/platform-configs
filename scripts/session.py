@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # BLAST RADIUS: resource
 # TICKET: idejon-lab-session-endpoints
-"""Session private endpoints: status, up [--vault], down.
+"""Session private endpoints: status, up, up-vault, down.
 
 The endpoints exist only while the lab is in use. This script keeps no state: every ID is
 built from the bootstrap receipt, an endpoint is recognised by its `lifecycle = session`
@@ -21,21 +21,33 @@ from protocol import REASONS, REPOSITORY, Rejected, rejection_code
 from cloud import ARM_CODE, Azure, AzureTokenFailure, RemoteHTTPFailure, exchange, load_config, verify_environment
 
 ENVIRONMENT = "foundation-session"
-API = {"endpoint": "2023-11-01", "interface": "2023-11-01", "vault": "2023-07-01", "state": "2023-05-01"}
+API = {"endpoint": "2023-11-01", "interface": "2023-11-01", "vault": "2023-07-01", "state": "2023-05-01", "foundry": "2024-10-01"}
 TAG, TAG_VALUE = "lifecycle", "session"
 WAIT_SECONDS, POLL_SECONDS = 300, 5
 FAILED = ("Failed", "Canceled")   # provisioning states Azure does not leave by itself
 OPERATION_READS = 3               # how often a failed write's operation is read before reporting it unfinished
 IDENTITY = ("tag", "location", "subnet", "target")   # the differences that never depend on how far creation has got
-# The names are the ones the foundation used. The runner job network policy and the acceptance
-# checks name these addresses, so both are fixed here. `member` is the target's required member.
+# The first two names are the ones the foundation used. The runner job network policy and the
+# acceptance checks name these addresses, so all are fixed here. `members` maps each member the
+# target requires to its address; `zones` are the receipt keys of the zones that get a record.
+# An `optional` endpoint is skipped, not refused, while the receipt does not carry its grants
+# or its target has not been created yet.
 ENDPOINTS = {
     "state": {"name": "pe-{project}-environment-state", "connection": "environment-state", "group": "blob",
-              "member": "blob", "address": "10.64.2.5", "zone": "blob_dns_zone"},
+              "members": {"blob": "10.64.2.5"}, "zones": ("blob_dns_zone",)},
     "vault": {"name": "pe-{project}-seed-vault", "connection": "seed-vault", "group": "vault",
-              "member": "default", "address": "10.64.2.4", "zone": "vault_dns_zone"},
+              "members": {"default": "10.64.2.4"}, "zones": ("vault_dns_zone",)},
+    # A Foundry resource (Microsoft.CognitiveServices account of kind AIServices) in the environment's
+    # resource group. Its one private link group has three required members and three zones.
+    "foundry": {"name": "pe-{project}-foundry", "connection": "foundry", "group": "account", "optional": True,
+                "members": {"default": "10.64.2.6", "secondary": "10.64.2.7", "third": "10.64.2.8"},
+                "zones": ("cognitive_dns_zone", "openai_dns_zone", "foundry_dns_zone")},
 }
+# Which endpoints each creating command wants. `down` removes every session endpoint and `status` lists them all.
+SETS = {"up": ("state", "foundry"), "up-vault": ("state", "vault")}
 COMMANDS = ("status", "up", "up-vault", "down")
+# Why an optional endpoint was skipped: fixed words, printed as `skip=<endpoint>:<why>`.
+NOT_IN_RECEIPT, GRANT_DEFERRED, TARGET_ABSENT = "not-in-receipt", "grant-deferred", "target-absent"
 # Every segment starts with a letter or digit, so "." and ".." can never be one.
 SEGMENT = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 GROUP = r"/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9][A-Za-z0-9._()-]*"
@@ -50,7 +62,11 @@ SHAPES = {"management": "", "vault": "/providers/Microsoft.KeyVault/vaults/{s}",
           "state": "/providers/Microsoft.Storage/storageAccounts/{s}",
           "subnet": "/providers/Microsoft.Network/virtualNetworks/{s}/subnets/{s}",
           "vault_dns_zone": "/providers/Microsoft.Network/privateDnsZones/{s}",
-          "blob_dns_zone": "/providers/Microsoft.Network/privateDnsZones/{s}"}
+          "blob_dns_zone": "/providers/Microsoft.Network/privateDnsZones/{s}",
+          "foundry": "/providers/Microsoft.CognitiveServices/accounts/{s}",
+          "cognitive_dns_zone": "/providers/Microsoft.Network/privateDnsZones/{s}",
+          "openai_dns_zone": "/providers/Microsoft.Network/privateDnsZones/{s}",
+          "foundry_dns_zone": "/providers/Microsoft.Network/privateDnsZones/{s}"}
 # private message -> (public code, plain reason). Anything else falls back to protocol.REASONS.
 SESSION_REASONS = {
     "trusted main session workflow required": ("untrusted-run", "Only a manual or scheduled run of main with deployment enabled is accepted."),
@@ -60,7 +76,7 @@ SESSION_REASONS = {
     "session target mismatch": ("target-mismatch", "A session target in the bootstrap receipt is missing, outside the receipt's subscription or of the wrong type."),
     "unexpected resource path": ("target-mismatch", "A resource path was outside the receipt's subscription or malformed."),
     "session listing is incomplete": ("listing-incomplete", "Azure returned a partial or malformed list of endpoints. Nothing was decided from it."),
-    "session target connections are unreadable": ("target-unreadable", "The vault or the state account did not report its private endpoint connections in the expected form."),
+    "session target connections are unreadable": ("target-unreadable", "A target did not report its private endpoint connections in the expected form."),
     "remote request rejected": ("remote-unreachable", "A request to GitHub or Azure did not complete. A write may or may not have happened: run status, then repeat the command."),
     "redirects are forbidden": ("remote-unreachable", "A request to GitHub or Azure was redirected and was not followed."),
     "deployment wiring has not been enabled": ("untrusted-run", "PLATFORM_DEPLOYMENT_ENABLED is not true for this repository."),
@@ -69,7 +85,7 @@ SESSION_REASONS = {
     "session endpoint was not approved at creation": ("not-approved", "Azure did not approve the endpoint when it was created. Run down to remove it."),
     "session endpoint failed to provision": ("provisioning-failed", "Azure reported the endpoint or its DNS zone group as failed after creating it. The next up replaces what failed; down removes the endpoint."),
     "session operation did not finish in time": ("timeout", "Azure did not finish within the wait. Run status, then repeat the command."),
-    "connection from outside the lab found": ("foreign-connection", "The vault or the state account has a private endpoint connection that is not one of the lab's endpoints."),
+    "connection from outside the lab found": ("foreign-connection", "A target has a private endpoint connection that is not one of the lab's endpoints."),
 }
 
 
@@ -82,8 +98,12 @@ class SessionFailure(Rejected):
 
 # -- the receipt -------------------------------------------------------------
 
-def layout(config):
-    """Every ID this script uses, read from the receipt and checked against its subscription."""
+def layout(config, foundry=True):
+    """Every ID this script uses, read from the receipt and checked against its subscription.
+
+    `foundry` is whether the command creates the Foundry endpoint. Only then does a wrong Foundry
+    value stop the run: removing, listing and the vault session must not depend on it.
+    """
     grants = config.get("session_grants")
     if not isinstance(grants, dict) or grants.get("environment") != ENVIRONMENT:
         raise Rejected("bootstrap receipt has no session grants")
@@ -113,7 +133,55 @@ def layout(config):
         raise Rejected("session target mismatch")
     if not isinstance(config.get("region"), str) or not re.fullmatch(r"[a-z0-9]{3,40}", config["region"]):
         raise Rejected("session target mismatch")
+    try:
+        optional, _ = foundry_layout(config, ids["management"])
+    except Rejected:
+        if foundry:
+            raise
+        optional = None
+    ids.update(optional or {})
     return ids
+
+
+def foundry_layout(config, management):
+    """(the Foundry IDs, None), or (None, why the receipt cannot give them).
+
+    A receipt saved before the Foundry bootstrap has no Foundry record, role or zone targets:
+    that is `not-in-receipt`. A deferred zone grant is `grant-deferred`. A receipt that carries
+    only some of them, or a value that is not what it must be, is refused, as for the other targets.
+    """
+    grants = config["session_grants"]
+    targets, roles = grants["foundation_targets"], grants.get("role_definitions")
+    zones = ENDPOINTS["foundry"]["zones"]
+    try:
+        records = [record for record in config["environments"].values() if "foundry" in record]
+        present = [bool(records), isinstance(roles, dict) and "foundry" in roles, *(key in targets for key in zones)]
+        if not any(present):
+            return None, NOT_IN_RECEIPT
+        if not all(present):
+            raise Rejected("session target mismatch")
+        if len(records) != 1:
+            raise Rejected("session target mismatch")
+        group = records[0]["resource_group"]["id"]
+        ids = {"foundry": records[0]["foundry"]["account_id"], **{key: targets[key]["id"] for key in zones}}
+        deferred = [targets[key]["grant_deferred"] for key in zones]
+    except (KeyError, TypeError, AttributeError):
+        raise Rejected("session target mismatch") from None
+    prefix = "/subscriptions/" + config["subscription_id"] + "/resourceGroups/"
+    for key, value in ids.items():
+        shape = GROUP + SHAPES[key].replace(".", r"\.").format(s=SEGMENT)
+        if not isinstance(value, str) or not re.fullmatch(shape, value) or not value.startswith(prefix):
+            raise Rejected("session target mismatch")
+    # The account is the environment's, in its own resource group; the zones are the foundation's.
+    if not isinstance(group, str) or not re.fullmatch(GROUP, group) or ids["foundry"].rsplit("/providers/", 1)[0] != group:
+        raise Rejected("session target mismatch")
+    if any(not ids[key].startswith(management + "/providers/Microsoft.Network/") for key in zones):
+        raise Rejected("session target mismatch")
+    if any(value is not True and value is not False for value in deferred):
+        raise Rejected("session target mismatch")
+    if any(deferred):
+        return None, GRANT_DEFERRED
+    return ids, None
 
 
 def collection(ids):
@@ -124,15 +192,16 @@ def endpoint_id(config, ids, key):
     return collection(ids) + "/" + ENDPOINTS[key]["name"].format(project=config["project"])
 
 
-def definitions(config, ids, vault):
-    """The endpoints `up` wants, as request bodies. The state endpoint always; the vault one on request."""
+def definitions(config, ids, keys):
+    """The named endpoints as request bodies, in the order given."""
     wanted = []
-    for key, spec in ENDPOINTS.items():
-        if key == "vault" and not vault:
-            continue
-        endpoint, zone = endpoint_id(config, ids, key), ids[spec["zone"]]
+    for key in keys:
+        spec = ENDPOINTS[key]
+        endpoint, zones = endpoint_id(config, ids, key), [ids[zone] for zone in spec["zones"]]
+        # One configuration per required member. A lone one keeps the name the first two endpoints always had.
+        names = {member: spec["group"] if len(spec["members"]) == 1 else spec["group"] + "-" + member for member in spec["members"]}
         wanted.append({
-            "key": key, "name": endpoint.rsplit("/", 1)[1], "id": endpoint, "address": spec["address"], "zone": zone,
+            "key": key, "name": endpoint.rsplit("/", 1)[1], "id": endpoint, "addresses": sorted(spec["members"].values()), "zones": zones,
             "body": {"location": config["region"],
                      "tags": {"project": config["project"], "managed_by": "session.py", TAG: TAG_VALUE},
                      "properties": {
@@ -140,11 +209,12 @@ def definitions(config, ids, vault):
                          # Listed here, not under manualPrivateLinkServiceConnections: Azure approves at creation or refuses.
                          "privateLinkServiceConnections": [{"name": spec["connection"], "properties": {
                              "privateLinkServiceId": ids[key], "groupIds": [spec["group"]]}}],
-                         "ipConfigurations": [{"name": spec["group"], "properties": {
-                             "groupId": spec["group"], "memberName": spec["member"], "privateIPAddress": spec["address"]}}]}},
+                         "ipConfigurations": [{"name": names[member], "properties": {
+                             "groupId": spec["group"], "memberName": member, "privateIPAddress": address}}
+                             for member, address in spec["members"].items()]}},
             "zone_group": {"id": endpoint + "/privateDnsZoneGroups/" + spec["group"],
-                           "body": {"properties": {"privateDnsZoneConfigs": [{
-                               "name": zone.rsplit("/", 1)[1], "properties": {"privateDnsZoneId": zone}}]}}}})
+                           "body": {"properties": {"privateDnsZoneConfigs": [
+                               {"name": zone.rsplit("/", 1)[1], "properties": {"privateDnsZoneId": zone}} for zone in zones]}}}})
     return wanted
 
 
@@ -296,8 +366,8 @@ def connection_status(endpoint):
     return (properties(both[0]).get("privateLinkServiceConnectionState") or {}).get("status") if len(both) == 1 else None
 
 
-def interface_address(arm, ids, endpoint):
-    """The address Azure actually gave the endpoint, read from its network interface in the management group."""
+def interface_addresses(arm, ids, endpoint):
+    """The addresses Azure actually gave the endpoint, sorted, read from its network interface in the management group."""
     interfaces = properties(endpoint).get("networkInterfaces") or []
     if len(interfaces) != 1 or not isinstance(interfaces[0], dict) or not isinstance(interfaces[0].get("id"), str):
         return None
@@ -305,7 +375,7 @@ def interface_address(arm, ids, endpoint):
         return None
     interface = arm.get(interfaces[0]["id"], API["interface"])
     addresses = [properties(item).get("privateIPAddress") for item in properties(interface).get("ipConfigurations") or []]
-    return addresses[0] if len(addresses) == 1 else None
+    return sorted(addresses) if addresses and all(isinstance(address, str) for address in addresses) else None
 
 
 def differences(endpoint, want):
@@ -313,31 +383,42 @@ def differences(endpoint, want):
     found, body = properties(endpoint), want["body"]["properties"]
     automatic, manual = links(endpoint)
     link = properties(automatic[0]) if len(automatic) == 1 else {}
-    addresses = found.get("ipConfigurations") or []
-    address = properties(addresses[0]) if len(addresses) == 1 else {}
     want_link = body["privateLinkServiceConnections"][0]["properties"]
-    want_address = body["ipConfigurations"][0]["properties"]
+    # Every required member at its own address, and nothing else.
+    triple = lambda item: tuple(properties(item).get(key) for key in ("groupId", "memberName", "privateIPAddress"))
+    addresses = [triple(item) for item in found.get("ipConfigurations") or []]
+    want_addresses = [triple(item) for item in body["ipConfigurations"]]
     checks = {
         "tag": tagged(endpoint),
         "location": same(str(endpoint.get("location", "")).replace(" ", ""), want["body"]["location"]),
         "subnet": same((found.get("subnet") or {}).get("id"), body["subnet"]["id"]),
         "approval": len(automatic) == 1 and not manual,
         "target": same(link.get("privateLinkServiceId"), want_link["privateLinkServiceId"]) and link.get("groupIds") == want_link["groupIds"],
-        "address": all(address.get(key) == want_address[key] for key in ("groupId", "memberName", "privateIPAddress")),
+        "address": len(addresses) == len(want_addresses) and all(item in addresses for item in want_addresses),
     }
     return sorted(name for name, matches in checks.items() if not matches)
 
 
-def connections(arm, ids):
-    """Private endpoint connections on the vault and the state account: target -> [(endpoint ID, status)]."""
+def connections(arm, ids, keys=()):
+    """Private endpoint connections on each target: target -> [(endpoint ID, status)].
+
+    An optional target is left out while the receipt does not carry it or it does not exist yet,
+    and when a creating command (`keys`) does not create its endpoint, so that a vault session
+    never depends on reading the Foundry account.
+    """
     found = {}
-    for key in ("state", "vault"):
+    for key, spec in ENDPOINTS.items():
+        if key not in ids or (spec.get("optional") and keys and key not in keys):
+            continue
         target = arm.get(ids[key], API[key])
         if target is None:
+            if spec.get("optional"):
+                continue
             raise Rejected("session target mismatch")
         listed = properties(target).get("privateEndpointConnections")
-        # A storage account always reports the list, empty or not (read from Azure). A vault with
-        # no connection may leave it out, so only there does a missing list mean none.
+        # A storage account reports the list, empty or not, and so did the one Foundry account read so far
+        # (another account, with no endpoint). A vault with no connection may leave it out, so only there
+        # does a missing list mean none.
         if listed is None and key == "vault":
             listed = []
         if not isinstance(listed, list) or any(not isinstance(item, dict) for item in listed):
@@ -407,20 +488,42 @@ def ensure(arm, ids, want, wait, written):
         arm.put(want["zone_group"]["id"], API["endpoint"], want["zone_group"]["body"])
         wrote(written, want["name"], "zone-group")
     group = wait(want["zone_group"]["id"], API["endpoint"])   # an existing group must read Succeeded too
-    zones = properties(group).get("privateDnsZoneConfigs") or []
-    if len(zones) != 1 or not same(properties(zones[0]).get("privateDnsZoneId"), want["zone"]):
+    zones = [properties(zone).get("privateDnsZoneId") for zone in properties(group).get("privateDnsZoneConfigs") or []]
+    if len(zones) != len(want["zones"]) or any(not isinstance(zone, str) for zone in zones) \
+            or sorted(zone.lower() for zone in zones) != sorted(zone.lower() for zone in want["zones"]):
         raise SessionFailure("session zone group differs from its definition", endpoint=want["name"])
-    if interface_address(arm, ids, current) != want["address"]:
+    if interface_addresses(arm, ids, current) != want["addresses"]:
         raise SessionFailure("session endpoint differs from its definition", endpoint=want["name"], differs="interface-address")
 
 
-def up(arm, config, ids, vault, wait):
-    """Create the wanted endpoints. Nothing is written while a foreign connection exists. Returns what was written."""
-    refuse_foreign(config, ids, connections(arm, ids))
+def skipped(config, ids, keys, found):
+    """{endpoint key: why} for the wanted optional endpoints that cannot be made yet."""
+    reasons = {}
+    for key in keys:
+        if not ENDPOINTS[key].get("optional"):
+            continue
+        if key not in ids:
+            reasons[key] = foundry_layout(config, ids["management"])[1]
+        elif key not in found:
+            reasons[key] = TARGET_ABSENT
+    return reasons
+
+
+def up(arm, config, ids, keys, wait):
+    """Create the wanted endpoints. Nothing is written while a foreign connection exists.
+
+    Returns (what was written, what was skipped). A skip is printed before anything is written.
+    """
+    found = connections(arm, ids, keys)
+    refuse_foreign(config, ids, found)
+    reasons = skipped(config, ids, keys, found)
+    skips = [f"{key}:{reason}" for key, reason in reasons.items()]
+    for skip in skips:
+        print("skip=" + skip)
     written = []
-    for want in definitions(config, ids, vault):
+    for want in definitions(config, ids, [key for key in keys if key not in reasons]):
         ensure(arm, ids, want, wait, written)
-    return written
+    return written, skips
 
 
 def down(arm, config, ids, wait):
@@ -453,35 +556,40 @@ def word(value):
 
 
 def label(config, name):
-    """An endpoint's public name: its own if it is one of the lab's two, otherwise just `other`."""
+    """An endpoint's public name: its own if it is one of the lab's, otherwise just `other`."""
     return name if name in [spec["name"].format(project=config["project"]) for spec in ENDPOINTS.values()] else "other"
 
 
-def survey(arm, config, ids):
-    """Public facts about every endpoint in the management group and the connections on both targets."""
+def survey(arm, config, ids, keys=()):
+    """Public facts about every endpoint in the management group and the connections on each target."""
     endpoints = []
+    # Addresses are printed only when they are exactly one endpoint's defined set, which is already public.
+    known = [sorted(spec["members"].values()) for spec in ENDPOINTS.values()]
     for endpoint in arm.list(collection(ids), API["endpoint"]):
         automatic, manual = links(endpoint)
-        address = interface_address(arm, ids, endpoint)
+        addresses = interface_addresses(arm, ids, endpoint)
         endpoints.append({
             "endpoint": label(config, endpoint.get("name")),
             "session": tagged(endpoint),
             "provisioning": word(properties(endpoint).get("provisioningState")),
             "approval": "automatic" if automatic and not manual else "manual",
             "connection": word(connection_status(endpoint)),
-            "address": address if address in [spec["address"] for spec in ENDPOINTS.values()] else "unknown" if address is None else "other"})
-    found = connections(arm, ids)
+            "address": ",".join(addresses) if addresses in known else "unknown" if addresses is None else "other"})
+    found = connections(arm, ids, keys)
     counts = foreign(config, ids, found)
     targets = [{"target": key, "connections": len(found[key]), "foreign": counts[key]} for key in sorted(found)]
     return sorted(endpoints, key=lambda item: item["endpoint"]), targets
 
 
-def run(command, vault, arm, config, ids, wait):
+def run(command, keys, arm, config, ids, wait):
     """One command, then the survey. A foreign connection fails every command, after `down` has removed what it can."""
     fields, failure = {}, None
     try:
         if command == "up":
-            fields["written"] = ",".join(up(arm, config, ids, vault, wait)) or "nothing"
+            written, skips = up(arm, config, ids, keys, wait)
+            fields["written"] = ",".join(written) or "nothing"
+            if any(ENDPOINTS[key].get("optional") for key in keys):
+                fields["skipped"] = ",".join(skips) or "nothing"
         elif command == "down":
             removed, failures = down(arm, config, ids, wait)
             fields["removed"] = ",".join(removed) or "nothing"
@@ -490,7 +598,7 @@ def run(command, vault, arm, config, ids, wait):
         failure = caught
     # After a failed command too, so the log shows what exists now.
     try:
-        endpoints, targets = survey(arm, config, ids)
+        endpoints, targets = survey(arm, config, ids, keys)
         report(endpoints, targets)
     except Rejected:
         if failure is None:
@@ -580,11 +688,13 @@ def session_context(command):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Session private endpoints.")
     parser.add_argument("command", choices=COMMANDS)
-    parser.add_argument("--vault", action="store_true", help="with up: also create the vault endpoint")
+    parser.add_argument("--vault", action="store_true", help="with up: the same as up-vault")
     args = parser.parse_args(argv)
-    command, vault = ("up", True) if args.command == "up-vault" else (args.command, args.vault)
-    if vault and command != "up":
+    if args.vault and args.command != "up":
         parser.error("--vault applies to up only")
+    # Both creating commands run `up` with their own set of endpoints.
+    chosen = "up-vault" if args.vault else args.command
+    command, keys = ("up", SETS[chosen]) if chosen in SETS else (chosen, ())
     stage, error, fields = "workflow-context", None, {}
     try:
         session_context(command)
@@ -592,10 +702,10 @@ def main(argv=None):
         verify_environment(ENVIRONMENT)
         stage = "configuration"
         config = load_config()
-        ids = layout(config)
+        ids = layout(config, foundry="foundry" in keys)
         arm = Arm(Azure(config, "session"), config["subscription_id"], collection(ids))
         stage = command
-        fields = run(command, vault, arm, config, ids, functools.partial(settle, arm))
+        fields = run(command, keys, arm, config, ids, functools.partial(settle, arm))
     except Exception as caught:
         error = caught
     if error is None:

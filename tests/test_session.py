@@ -28,7 +28,15 @@ OTHER = BOOT + "/providers/Microsoft.Storage/storageAccounts/fixtureother"
 ENDPOINTS = MGMT + "/providers/Microsoft.Network/privateEndpoints"
 STATE_ENDPOINT = ENDPOINTS + "/pe-idejon-lab-environment-state"
 VAULT_ENDPOINT = ENDPOINTS + "/pe-idejon-lab-seed-vault"
-PRIVATE = re.compile(r"/subscriptions/|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-|fixtureenvstate|kv-fixture|rg-fixture|[{}]")
+ENVRG = SUB + "/resourceGroups/rg-fixture-dev01"
+FOUNDRY = ENVRG + "/providers/Microsoft.CognitiveServices/accounts/aif-fixture"
+FOUNDRY_ENDPOINT = ENDPOINTS + "/pe-idejon-lab-foundry"
+FOUNDRY_GROUP = FOUNDRY_ENDPOINT + "/privateDnsZoneGroups/account"
+FOUNDRY_ZONES = {"cognitive_dns_zone": "privatelink.cognitiveservices.azure.com", "openai_dns_zone": "privatelink.openai.azure.com",
+                 "foundry_dns_zone": "privatelink.services.ai.azure.com"}
+FOUNDRY_ADDRESSES = "10.64.2.6,10.64.2.7,10.64.2.8"
+PRIVATE = re.compile(r"/subscriptions/|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-|fixtureenvstate|kv-fixture|aif-fixture|rg-fixture|[{}]")
+UP, UP_VAULT = session.SETS["up"], session.SETS["up-vault"]
 ENV = {"GITHUB_REPOSITORY": "idejon-lab/platform-configs", "GITHUB_REF": "refs/heads/main",
        "GITHUB_EVENT_NAME": "workflow_dispatch", "PLATFORM_DEPLOYMENT_ENABLED": "true"}
 
@@ -52,9 +60,20 @@ def receipt():
                                    "blob_dns_zone": target("privatelink.blob.core.windows.net", ZONES + "privatelink.blob.core.windows.net")}}}
 
 
+def foundry_receipt():
+    """A receipt saved after the Foundry bootstrap: the account record, the role and the three zone targets."""
+    config = receipt()
+    target = lambda name: {"name": name, "id": ZONES + name, "present_at_review": True, "grant_deferred": False}
+    config["environments"]["dev01"].update(resource_group={"name": "rg-fixture-dev01", "id": ENVRG},
+                                           foundry={"account_name": "aif-fixture", "account_id": FOUNDRY, "developer_assignment_ids": []})
+    config["session_grants"]["foundation_targets"].update({key: target(name) for key, name in FOUNDRY_ZONES.items()})
+    config["session_grants"]["role_definitions"] = {key: {"name": "idejon-lab-session-" + key} for key in ("endpoints", "link", "foundry")}
+    return config
+
+
 class FakeArm:
-    """Azure as the script sees it: endpoints, their interfaces and zone groups, and the two targets."""
-    def __init__(self):
+    """Azure as the script sees it: endpoints, their interfaces and zone groups, and the targets."""
+    def __init__(self, foundry=False):
         # As Azure reports them: a storage account always lists its connections, a vault without any may not.
         self.resources = {VAULT: {"name": "kv-fixture", "properties": {}},
                           STATE: {"name": "fixtureenvstate", "properties": {"privateEndpointConnections": []}},
@@ -67,6 +86,12 @@ class FakeArm:
         self.refuse_delete = ()          # endpoint IDs whose delete Azure refuses
         self.failing = 0                 # how many of the next endpoint creates Azure ends as Failed
         self.failure_fields = {"azure_operation": "Failed", "azure_error_code": "InternalServerError"}
+        if foundry:
+            self.create_account()
+
+    def create_account(self):
+        """What the environment pipeline does: the Foundry account exists and, like a storage account, lists its connections."""
+        self.resources[FOUNDRY] = {"name": "aif-fixture", "kind": "AIServices", "properties": {"privateEndpointConnections": []}}
 
     @property
     def writes(self):
@@ -109,7 +134,8 @@ class FakeArm:
         interface = resource.replace("/privateEndpoints/", "/networkInterfaces/") + "-nic"
         if self.interface_group:
             interface = interface.replace("rg-fixture-management", self.interface_group)
-        self.resources[interface] = {"properties": {"ipConfigurations": [{"properties": {"privateIPAddress": self.given_address or (wanted[0] if wanted else "10.64.2.4")}}]}}
+        given = [self.given_address] if self.given_address else wanted or ["10.64.2.4"]
+        self.resources[interface] = {"properties": {"ipConfigurations": [{"properties": {"privateIPAddress": address}} for address in given]}}
         found["networkInterfaces"] = [{"id": interface}]
 
     def delete(self, resource, version):
@@ -119,7 +145,9 @@ class FakeArm:
         for key in [key for key in self.resources if key == resource or key.startswith(resource + "/")]:
             del self.resources[key]
         self.resources.pop(resource.replace("/privateEndpoints/", "/networkInterfaces/") + "-nic", None)
-        for target in (VAULT, STATE):
+        for target in (VAULT, STATE, FOUNDRY):
+            if target not in self.resources:
+                continue
             kept = [item for item in self.resources[target]["properties"].get("privateEndpointConnections", []) if item["properties"]["privateEndpoint"]["id"] != resource]
             self.resources[target]["properties"]["privateEndpointConnections"] = kept
 
@@ -158,8 +186,9 @@ class Fixture(unittest.TestCase):
         self.arm = FakeArm()
 
     def run_command(self, command, vault=False):
+        keys = (UP_VAULT if vault else UP) if command == "up" else ()
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            fields = session.run(command, vault, self.arm, self.config, self.ids, no_wait(self.arm))
+            fields = session.run(command, keys, self.arm, self.config, self.ids, no_wait(self.arm))
         return fields, out.getvalue()
 
 
@@ -213,7 +242,7 @@ class ReceiptTests(unittest.TestCase):
 
 class DefinitionTests(Fixture):
     def test_state_endpoint_request_is_exact(self):
-        wanted = session.definitions(self.config, self.ids, vault=False)
+        wanted = session.definitions(self.config, self.ids, ("state",))
         self.assertEqual([want["key"] for want in wanted], ["state"])
         self.assertEqual(wanted[0]["id"], STATE_ENDPOINT)
         self.assertEqual(wanted[0]["body"], {
@@ -226,7 +255,7 @@ class DefinitionTests(Fixture):
             {"name": "privatelink.blob.core.windows.net", "properties": {"privateDnsZoneId": ZONES + "privatelink.blob.core.windows.net"}}]}}})
 
     def test_vault_endpoint_only_on_request_and_at_its_fixed_address(self):
-        wanted = session.definitions(self.config, self.ids, vault=True)
+        wanted = session.definitions(self.config, self.ids, UP_VAULT)
         self.assertEqual([want["key"] for want in wanted], ["state", "vault"])
         vault = wanted[1]
         self.assertEqual(vault["id"], VAULT_ENDPOINT)
@@ -235,7 +264,7 @@ class DefinitionTests(Fixture):
         self.assertEqual(vault["zone_group"]["body"]["properties"]["privateDnsZoneConfigs"][0]["properties"]["privateDnsZoneId"], ZONES + "privatelink.vaultcore.azure.net")
 
     def test_no_definition_ever_asks_for_manual_approval(self):
-        for want in session.definitions(self.config, self.ids, vault=True):
+        for want in session.definitions(self.config, self.ids, UP_VAULT):
             self.assertNotIn("manualPrivateLinkServiceConnections", want["body"]["properties"])
             self.assertNotIn("requestMessage", json.dumps(want["body"]))
 
@@ -341,7 +370,7 @@ class UpTests(Fixture):
     def test_a_failed_session_endpoint_is_replaced_once(self):
         self.arm.failing = 1
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(session.SessionFailure):
-            session.run("up", False, self.arm, self.config, self.ids, no_wait(self.arm))
+            session.run("up", UP, self.arm, self.config, self.ids, no_wait(self.arm))
         self.assertEqual(self.arm.resources[STATE_ENDPOINT]["properties"]["provisioningState"], "Failed")
         self.arm.calls.clear()
         fields, out = self.run_command("up")
@@ -353,7 +382,7 @@ class UpTests(Fixture):
     def test_the_replacement_is_created_only_after_the_failed_endpoint_is_gone(self):
         self.arm.failing = 1
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(session.SessionFailure):
-            session.run("up", False, self.arm, self.config, self.ids, no_wait(self.arm))
+            session.run("up", UP, self.arm, self.config, self.ids, no_wait(self.arm))
         real_get, real_put, real_delete, pending = self.arm.get, self.arm.put, self.arm.delete, []
         def delete(resource, version):       # Azure accepts the delete and finishes it a few reads later
             self.arm.calls.append(("DELETE", resource))
@@ -378,7 +407,7 @@ class UpTests(Fixture):
         for _ in range(2):
             self.arm.calls.clear()
             with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(session.SessionFailure) as failure:
-                session.run("up", False, self.arm, self.config, self.ids, no_wait(self.arm))
+                session.run("up", UP, self.arm, self.config, self.ids, no_wait(self.arm))
         self.assertEqual(str(failure.exception), "session endpoint failed to provision")
         self.assertEqual(failure.exception.fields, {"azure_operation": "Failed", "azure_error_code": "InternalServerError"})
         self.assertEqual(self.arm.writes, [("DELETE", STATE_ENDPOINT), ("PUT", STATE_ENDPOINT)])
@@ -390,7 +419,7 @@ class UpTests(Fixture):
             self.arm.resources[STATE_ENDPOINT]["properties"]["provisioningState"] = state
             self.arm.calls.clear()
             with self.subTest(state=state), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(session.SessionFailure) as failure:
-                session.run("up", False, self.arm, self.config, self.ids, no_wait(self.arm))
+                session.run("up", UP, self.arm, self.config, self.ids, no_wait(self.arm))
             self.assertEqual(str(failure.exception), "session endpoint differs from its definition")
             self.assertEqual(self.arm.writes, [])
 
@@ -399,7 +428,7 @@ class UpTests(Fixture):
         self.arm.resources[STATE_ENDPOINT]["properties"]["provisioningState"] = "Updating"
         self.arm.calls.clear()
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(session.SessionFailure, "did not finish in time"):
-            session.run("up", False, self.arm, self.config, self.ids, no_wait(self.arm))
+            session.run("up", UP, self.arm, self.config, self.ids, no_wait(self.arm))
         self.assertEqual(self.arm.writes, [])
 
     def fail_zone_groups(self, times):
@@ -415,7 +444,7 @@ class UpTests(Fixture):
         group = STATE_ENDPOINT + "/privateDnsZoneGroups/blob"
         self.fail_zone_groups(1)
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(session.SessionFailure) as failure:
-            session.run("up", False, self.arm, self.config, self.ids, no_wait(self.arm))
+            session.run("up", UP, self.arm, self.config, self.ids, no_wait(self.arm))
         self.assertEqual((str(failure.exception), failure.exception.fields["azure_error_code"]), ("session endpoint failed to provision", "InternalServerError"))
         self.assertEqual([call for call in self.arm.calls if call[0] == "OPERATION"], [("OPERATION", group)])
         self.arm.calls.clear()
@@ -428,7 +457,7 @@ class UpTests(Fixture):
         group = STATE_ENDPOINT + "/privateDnsZoneGroups/blob"
         self.fail_zone_groups(1)
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(session.SessionFailure):
-            session.run("up", False, self.arm, self.config, self.ids, no_wait(self.arm))
+            session.run("up", UP, self.arm, self.config, self.ids, no_wait(self.arm))
         real_get, real_put, real_delete, pending = self.arm.get, self.arm.put, self.arm.delete, []
         def delete(resource, version):       # Azure accepts the delete and finishes it a few reads later
             self.arm.calls.append(("DELETE", resource))
@@ -452,7 +481,7 @@ class UpTests(Fixture):
         for _ in range(2):
             self.arm.calls.clear()
             with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(session.SessionFailure, "failed to provision"):
-                session.run("up", False, self.arm, self.config, self.ids, no_wait(self.arm))
+                session.run("up", UP, self.arm, self.config, self.ids, no_wait(self.arm))
         group = STATE_ENDPOINT + "/privateDnsZoneGroups/blob"
         self.assertEqual(self.arm.writes, [("DELETE", group), ("PUT", group)])
 
@@ -461,14 +490,14 @@ class UpTests(Fixture):
         self.arm.resources[STATE_ENDPOINT + "/privateDnsZoneGroups/blob"]["properties"]["provisioningState"] = "Updating"
         self.arm.calls.clear()
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(session.SessionFailure, "did not finish in time"):
-            session.run("up", False, self.arm, self.config, self.ids, no_wait(self.arm))
+            session.run("up", UP, self.arm, self.config, self.ids, no_wait(self.arm))
         self.assertEqual(self.arm.writes, [])
 
     def test_up_vault_replaces_a_failed_vault_endpoint_and_leaves_the_good_one(self):
         self.run_command("up")
         self.arm.failing = 1
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(session.SessionFailure):
-            session.run("up", True, self.arm, self.config, self.ids, no_wait(self.arm))
+            session.run("up", UP_VAULT, self.arm, self.config, self.ids, no_wait(self.arm))
         self.arm.calls.clear()
         fields, _ = self.run_command("up", vault=True)
         self.assertEqual(self.arm.writes, [("DELETE", VAULT_ENDPOINT), ("PUT", VAULT_ENDPOINT), ("PUT", VAULT_ENDPOINT + "/privateDnsZoneGroups/vault")])
@@ -477,11 +506,11 @@ class UpTests(Fixture):
     def test_nothing_is_created_when_the_failed_endpoint_cannot_be_removed(self):
         self.arm.failing = 1
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(session.SessionFailure):
-            session.run("up", False, self.arm, self.config, self.ids, no_wait(self.arm))
+            session.run("up", UP, self.arm, self.config, self.ids, no_wait(self.arm))
         self.arm.refuse_delete = (STATE_ENDPOINT,)
         self.arm.calls.clear()
         with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(RemoteHTTPFailure):
-            session.run("up", False, self.arm, self.config, self.ids, no_wait(self.arm))
+            session.run("up", UP, self.arm, self.config, self.ids, no_wait(self.arm))
         self.assertEqual(self.arm.writes, [("DELETE", STATE_ENDPOINT)])
         self.assertNotIn("wrote=", out.getvalue())
         # Azure accepts the delete but never finishes it: the delete is shown, and still nothing is created.
@@ -489,14 +518,14 @@ class UpTests(Fixture):
         self.arm.delete = lambda resource, version: self.arm.calls.append(("DELETE", resource))
         self.arm.calls.clear()
         with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaisesRegex(session.SessionFailure, "did not finish in time"):
-            session.run("up", False, self.arm, self.config, self.ids, no_wait(self.arm))
+            session.run("up", UP, self.arm, self.config, self.ids, no_wait(self.arm))
         self.assertEqual(self.arm.writes, [("DELETE", STATE_ENDPOINT)])
         self.assertIn("wrote=pe-idejon-lab-environment-state:failed-endpoint-delete\n", out.getvalue())
 
     def test_a_failed_session_endpoint_that_also_differs_is_replaced_by_the_defined_one(self):
         self.arm.failing = 1
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(session.SessionFailure):
-            session.run("up", False, self.arm, self.config, self.ids, no_wait(self.arm))
+            session.run("up", UP, self.arm, self.config, self.ids, no_wait(self.arm))
         self.arm.resources[STATE_ENDPOINT]["properties"]["subnet"]["id"] = SUBNET + "-other"
         self.run_command("up")
         self.assertEqual(self.arm.resources[STATE_ENDPOINT]["properties"]["subnet"]["id"], SUBNET)
@@ -533,7 +562,7 @@ class UpTests(Fixture):
     def test_a_failed_up_still_shows_what_it_wrote_and_what_exists(self):
         self.arm.approval = "Pending"
         with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(session.SessionFailure):
-            session.run("up", True, self.arm, self.config, self.ids, no_wait(self.arm))
+            session.run("up", UP_VAULT, self.arm, self.config, self.ids, no_wait(self.arm))
         self.assertIn("wrote=pe-idejon-lab-environment-state:endpoint\n", out.getvalue())
         self.assertIn("endpoint=pe-idejon-lab-environment-state session=true provisioning=Succeeded approval=automatic connection=Pending address=10.64.2.5", out.getvalue())
         self.assertNotIn(VAULT_ENDPOINT, self.arm.resources)
@@ -576,7 +605,7 @@ class DownTests(Fixture):
         self.arm.refuse_delete = (STATE_ENDPOINT,)
         self.arm.calls.clear()
         with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(RemoteHTTPFailure) as failure:
-            session.run("down", False, self.arm, self.config, self.ids, no_wait(self.arm))
+            session.run("down", (), self.arm, self.config, self.ids, no_wait(self.arm))
         self.assertEqual(failure.exception.arm_code, "AnotherOperationInProgress")
         self.assertEqual(sorted(self.arm.writes), [("DELETE", STATE_ENDPOINT), ("DELETE", VAULT_ENDPOINT)])
         self.assertNotIn(VAULT_ENDPOINT, self.arm.resources)
@@ -585,7 +614,7 @@ class DownTests(Fixture):
         self.assertIn("endpoint=pe-idejon-lab-environment-state session=true", out.getvalue())
 
     def test_a_tagged_endpoint_with_another_name_is_removed_but_not_named(self):
-        self.arm.put(ENDPOINTS + "/kv-fixture", "v", session.definitions(self.config, self.ids, False)[0]["body"])
+        self.arm.put(ENDPOINTS + "/kv-fixture", "v", session.definitions(self.config, self.ids, ("state",))[0]["body"])
         self.arm.resources[ENDPOINTS + "/kv-fixture"]["properties"]["privateLinkServiceConnections"][0]["properties"]["privateLinkServiceId"] = OTHER
         self.arm.resources[STATE]["properties"]["privateEndpointConnections"] = []
         fields, out = self.run_command("down")
@@ -726,6 +755,434 @@ class StatusTests(Fixture):
         self.assertIn("endpoint=other session=false provisioning=unknown approval=manual connection=Approved address=other", out)
         self.assertEqual(out.count("endpoint=other session=false provisioning=Succeeded approval=manual connection=Approved address=other"), 3)
         self.assertNotIn("10.64.2.77", out)
+
+
+class FoundryReceiptTests(unittest.TestCase):
+    def test_the_foundry_ids_come_from_the_receipt(self):
+        ids = session.layout(foundry_receipt())
+        self.assertEqual(ids, {"management": MGMT, "vault": VAULT, "state": STATE, "subnet": SUBNET,
+                               "vault_dns_zone": ZONES + "privatelink.vaultcore.azure.net",
+                               "blob_dns_zone": ZONES + "privatelink.blob.core.windows.net",
+                               "foundry": FOUNDRY, **{key: ZONES + name for key, name in FOUNDRY_ZONES.items()}})
+        self.assertEqual(session.foundry_layout(foundry_receipt(), MGMT)[1], None)
+
+    PARTIAL = {
+        "no account record": lambda r: r["environments"]["dev01"].pop("foundry"),
+        "no role definitions": lambda r: r["session_grants"].pop("role_definitions"),
+        "no foundry role": lambda r: r["session_grants"]["role_definitions"].pop("foundry"),
+        "role definitions are not a record": lambda r: r["session_grants"].update(role_definitions=["foundry"]),
+        **{"no " + key: (lambda key: lambda r: r["session_grants"]["foundation_targets"].pop(key))(key) for key in FOUNDRY_ZONES},
+        "only the account record": lambda r: (r["session_grants"].pop("role_definitions"),
+                                              [r["session_grants"]["foundation_targets"].pop(key) for key in FOUNDRY_ZONES]),
+        "only the zone targets": lambda r: (r["session_grants"].pop("role_definitions"), r["environments"]["dev01"].pop("foundry")),
+        "only the role": lambda r: (r["environments"]["dev01"].pop("foundry"),
+                                    [r["session_grants"]["foundation_targets"].pop(key) for key in FOUNDRY_ZONES]),
+    }
+
+    def test_a_receipt_from_before_the_foundry_bootstrap_has_no_foundry_ids(self):
+        old = receipt()
+        self.assertEqual(session.foundry_layout(old, MGMT), (None, "not-in-receipt"))
+        self.assertFalse([key for key in session.layout(old) if "foundry" in key or key in FOUNDRY_ZONES])
+        # With other role definitions present too, as in a real receipt from before the Foundry bootstrap.
+        old["session_grants"]["role_definitions"] = {"endpoints": {}, "link": {}}
+        self.assertEqual(session.foundry_layout(old, MGMT), (None, "not-in-receipt"))
+
+    def test_a_receipt_with_only_part_of_the_foundry_record_is_refused_for_up_and_ignored_otherwise(self):
+        # The bootstrap writes the account record, the role and the three zone targets together, or none of them.
+        for name, change in self.PARTIAL.items():
+            config = foundry_receipt()
+            change(config)
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(Rejected, "session target mismatch"):
+                    session.foundry_layout(config, MGMT)
+                with self.assertRaisesRegex(Rejected, "session target mismatch"):
+                    session.layout(config)
+                # Removing, listing and the vault session go on without the Foundry IDs.
+                self.assertEqual(session.layout(config, foundry=False), session.layout(receipt()))
+
+    def test_a_wrong_foundry_value_is_ignored_unless_the_command_creates_the_foundry_endpoint(self):
+        config = foundry_receipt()
+        config["environments"]["dev01"]["foundry"]["account_id"] = FOUNDRY.replace("rg-fixture-dev01", "rg-fixture-management")
+        with self.assertRaisesRegex(Rejected, "session target mismatch"):
+            session.layout(config)
+        self.assertEqual(session.layout(config, foundry=False), session.layout(receipt()))
+        # A good record is used whatever the command, so `status` and `down` still check the account's connections.
+        self.assertEqual(session.layout(foundry_receipt(), foundry=False), session.layout(foundry_receipt()))
+        self.assertIn("foundry", session.layout(foundry_receipt(), foundry=False))
+
+    def test_a_deferred_foundry_zone_grant_is_a_skip_and_never_a_refusal(self):
+        for key in FOUNDRY_ZONES:
+            config = foundry_receipt()
+            config["session_grants"]["foundation_targets"][key]["grant_deferred"] = True
+            with self.subTest(key=key):
+                self.assertEqual(session.layout(config), session.layout(receipt()))
+                self.assertEqual(session.foundry_layout(config, MGMT), (None, "grant-deferred"))
+
+    def test_the_original_targets_are_checked_as_before_with_a_foundry_receipt(self):
+        config = foundry_receipt()
+        config["session_grants"]["foundation_targets"]["blob_dns_zone"]["grant_deferred"] = True
+        with self.assertRaisesRegex(Rejected, "deferred"):
+            session.layout(config)
+        config = foundry_receipt()
+        config["vault"]["id"] = STATE
+        with self.assertRaisesRegex(Rejected, "session target mismatch"):
+            session.layout(config)
+
+    def test_foundry_values_that_are_present_but_wrong_are_refused(self):
+        elsewhere = "/subscriptions/99999999-9999-9999-9999-999999999999"
+        zone = lambda r, key="openai_dns_zone": r["session_grants"]["foundation_targets"][key]
+        account = lambda r: r["environments"]["dev01"]["foundry"]
+        changes = {
+            "account in another subscription": lambda r: (account(r).update(account_id=FOUNDRY.replace(SUB, elsewhere)),
+                                                          r["environments"]["dev01"]["resource_group"].update(id=ENVRG.replace(SUB, elsewhere))),
+            "account outside its environment group": lambda r: account(r).update(account_id=FOUNDRY.replace("rg-fixture-dev01", "rg-fixture-bootstrap")),
+            "account is a storage account": lambda r: account(r).update(account_id=ENVRG + "/providers/Microsoft.Storage/storageAccounts/aiffixture"),
+            "account is a child resource": lambda r: account(r).update(account_id=FOUNDRY + "/projects/labs"),
+            "account id with a query": lambda r: account(r).update(account_id=FOUNDRY + "?x=1"),
+            "account id is not text": lambda r: account(r).update(account_id=None),
+            "account id missing": lambda r: account(r).pop("account_id"),
+            "account record is not a record": lambda r: r["environments"]["dev01"].update(foundry="aif-fixture"),
+            "environment group missing": lambda r: r["environments"]["dev01"].pop("resource_group"),
+            "environment group is not a group": lambda r: r["environments"]["dev01"]["resource_group"].update(id=FOUNDRY),
+            "two accounts": lambda r: r["environments"].update(dev02={"state": {"storage_account_id": STATE}, "resource_group": {"id": ENVRG + "2"},
+                                                                     "foundry": {"account_id": FOUNDRY.replace("dev01", "dev012")}}),
+            "zone outside management": lambda r: zone(r).update(id=BOOT + "/providers/Microsoft.Network/privateDnsZones/privatelink.openai.azure.com"),
+            "zone is a link": lambda r: zone(r).update(id=zone(r)["id"] + "/virtualNetworkLinks/x"),
+            "zone id missing": lambda r: zone(r).pop("id"),
+            "zone target is not a record": lambda r: r["session_grants"]["foundation_targets"].update(openai_dns_zone="x"),
+            "deferral unknown": lambda r: zone(r).pop("grant_deferred"),
+            "deferral is null": lambda r: zone(r).update(grant_deferred=None),
+            "deferral is text": lambda r: zone(r, "foundry_dns_zone").update(grant_deferred="false"),
+            "a wrong zone that is also deferred": lambda r: zone(r).update(id=BOOT + "/providers/Microsoft.Network/privateDnsZones/x", grant_deferred=True),
+        }
+        for name, change in changes.items():
+            config = foundry_receipt()
+            change(config)
+            with self.subTest(name=name), self.assertRaisesRegex(Rejected, "session target mismatch"):
+                session.layout(config)
+
+
+class FoundryFixture(Fixture):
+    def setUp(self):
+        self.config = foundry_receipt()
+        self.ids = session.layout(self.config)
+        self.arm = FakeArm(foundry=True)
+
+
+class FoundryDefinitionTests(FoundryFixture):
+    def test_the_sets_are_exactly_these(self):
+        self.assertEqual(session.SETS, {"up": ("state", "foundry"), "up-vault": ("state", "vault")})
+        self.assertEqual(session.COMMANDS, ("status", "up", "up-vault", "down"))
+        self.assertEqual([key for key, spec in session.ENDPOINTS.items() if spec.get("optional")], ["foundry"])
+        addresses = [address for spec in session.ENDPOINTS.values() for address in spec["members"].values()]
+        self.assertEqual(sorted(addresses), ["10.64.2.4", "10.64.2.5", "10.64.2.6", "10.64.2.7", "10.64.2.8"])
+        self.assertEqual(len({spec["name"] for spec in session.ENDPOINTS.values()}), 3)
+
+    def test_foundry_endpoint_request_is_exact(self):
+        wanted = session.definitions(self.config, self.ids, UP)
+        self.assertEqual([want["key"] for want in wanted], ["state", "foundry"])
+        foundry = wanted[1]
+        self.assertEqual(foundry["id"], FOUNDRY_ENDPOINT)
+        configuration = lambda member, address: {"name": "account-" + member, "properties": {"groupId": "account", "memberName": member, "privateIPAddress": address}}
+        self.assertEqual(foundry["body"], {
+            "location": "northcentralus",
+            "tags": {"project": "idejon-lab", "managed_by": "session.py", "lifecycle": "session"},
+            "properties": {"subnet": {"id": SUBNET},
+                           "privateLinkServiceConnections": [{"name": "foundry", "properties": {"privateLinkServiceId": FOUNDRY, "groupIds": ["account"]}}],
+                           "ipConfigurations": [configuration("default", "10.64.2.6"), configuration("secondary", "10.64.2.7"), configuration("third", "10.64.2.8")]}})
+        self.assertEqual(foundry["zone_group"], {"id": FOUNDRY_GROUP, "body": {"properties": {"privateDnsZoneConfigs": [
+            {"name": name, "properties": {"privateDnsZoneId": ZONES + name}} for name in FOUNDRY_ZONES.values()]}}})
+        self.assertNotIn("manualPrivateLinkServiceConnections", foundry["body"]["properties"])
+
+    def test_the_first_two_definitions_are_what_they_were(self):
+        old = session.definitions(receipt(), session.layout(receipt()), UP_VAULT)
+        new = session.definitions(self.config, self.ids, UP_VAULT)
+        self.assertEqual([(want["body"], want["zone_group"]) for want in old], [(want["body"], want["zone_group"]) for want in new])
+        self.assertEqual([want["addresses"] for want in new], [["10.64.2.5"], ["10.64.2.4"]])
+
+
+class FoundryUpTests(FoundryFixture):
+    def test_up_creates_the_state_endpoint_then_the_foundry_endpoint(self):
+        fields, out = self.run_command("up")
+        self.assertEqual(self.arm.writes, [("PUT", STATE_ENDPOINT), ("PUT", STATE_ENDPOINT + "/privateDnsZoneGroups/blob"),
+                                           ("PUT", FOUNDRY_ENDPOINT), ("PUT", FOUNDRY_GROUP)])
+        self.assertEqual(fields["written"], "pe-idejon-lab-environment-state:endpoint,pe-idejon-lab-environment-state:zone-group,"
+                                            "pe-idejon-lab-foundry:endpoint,pe-idejon-lab-foundry:zone-group")
+        self.assertEqual((fields["skipped"], fields["endpoints"], fields["session_endpoints"]), ("nothing", 2, 2))
+        self.assertNotIn("skip=", out)
+        self.assertIn("wrote=pe-idejon-lab-foundry:endpoint\nwrote=pe-idejon-lab-foundry:zone-group\n", out)
+        self.assertIn("endpoint=pe-idejon-lab-foundry session=true provisioning=Succeeded approval=automatic connection=Approved address=" + FOUNDRY_ADDRESSES + "\n", out)
+        self.assertIn("target=foundry connections=1 foreign=0\ntarget=state connections=1 foreign=0\ntarget=vault connections=0 foreign=0\n", out)
+        self.assertIsNone(PRIVATE.search(out), out)
+
+    def test_a_second_up_writes_nothing(self):
+        self.run_command("up")
+        self.arm.calls.clear()
+        fields, out = self.run_command("up")
+        self.assertEqual(self.arm.writes, [])
+        self.assertEqual((fields["written"], fields["skipped"]), ("nothing", "nothing"))
+        self.assertNotIn("wrote=", out)
+
+    def test_up_vault_neither_creates_nor_mentions_the_foundry_endpoint(self):
+        fields, out = self.run_command("up", vault=True)
+        self.assertEqual([resource for method, resource in self.arm.writes],
+                         [STATE_ENDPOINT, STATE_ENDPOINT + "/privateDnsZoneGroups/blob", VAULT_ENDPOINT, VAULT_ENDPOINT + "/privateDnsZoneGroups/vault"])
+        self.assertNotIn("skipped", fields)
+        self.assertNotIn("skip=", out)
+        self.assertNotIn("pe-idejon-lab-foundry", out)
+        # Each creating command leaves the other's endpoints alone.
+        self.run_command("up")
+        self.arm.calls.clear()
+        fields, _ = self.run_command("up", vault=True)
+        self.assertEqual(self.arm.writes, [])
+        self.assertEqual(fields["session_endpoints"], 3)
+
+    def expect_skip(self, reason, reads_account):
+        fields, out = self.run_command("up")
+        self.assertEqual(self.arm.writes, [("PUT", STATE_ENDPOINT), ("PUT", STATE_ENDPOINT + "/privateDnsZoneGroups/blob")])
+        self.assertEqual((fields["skipped"], fields["session_endpoints"]), ("foundry:" + reason, 1))
+        # Said before anything is written, so a run that fails later still shows it.
+        self.assertTrue(out.startswith("skip=foundry:" + reason + "\nwrote=pe-idejon-lab-environment-state:endpoint\n"), out)
+        self.assertNotIn("target=foundry", out)
+        self.assertNotIn("pe-idejon-lab-foundry", out)
+        self.assertEqual(("GET", FOUNDRY) in self.arm.calls, reads_account)
+        self.assertIsNone(PRIVATE.search(out), out)
+
+    def test_a_receipt_from_before_the_foundry_bootstrap_skips_foundry_and_still_creates_the_state_endpoint(self):
+        self.config.clear()
+        self.config.update(receipt())
+        self.ids = session.layout(self.config)
+        self.expect_skip("not-in-receipt", reads_account=False)
+
+    def test_a_deferred_zone_grant_skips_foundry_and_still_creates_the_state_endpoint(self):
+        for key in FOUNDRY_ZONES:
+            self.setUp()
+            self.config["session_grants"]["foundation_targets"][key]["grant_deferred"] = True
+            self.ids = session.layout(self.config)
+            with self.subTest(key=key):
+                self.expect_skip("grant-deferred", reads_account=False)
+
+    def test_an_account_that_does_not_exist_yet_skips_foundry_and_the_next_up_creates_it(self):
+        self.arm = FakeArm()
+        self.expect_skip("target-absent", reads_account=True)
+        _, out = self.run_command("status")
+        self.assertNotIn("foundry", out)
+        self.arm.create_account()
+        self.arm.calls.clear()
+        fields, out = self.run_command("up")
+        self.assertEqual(self.arm.writes, [("PUT", FOUNDRY_ENDPOINT), ("PUT", FOUNDRY_GROUP)])
+        self.assertEqual((fields["skipped"], fields["session_endpoints"]), ("nothing", 2))
+
+    def test_an_account_that_cannot_be_read_is_a_refusal_and_nothing_is_written(self):
+        real_get = self.arm.get
+        def get(resource, version):
+            if resource == FOUNDRY:
+                self.arm.calls.append(("GET", resource))
+                raise RemoteHTTPFailure(403, None, "AuthorizationFailed", ("Microsoft.CognitiveServices/accounts/read",))
+            return real_get(resource, version)
+        self.arm.get = get
+        for command in ("up", "status"):
+            with self.subTest(command=command), contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(RemoteHTTPFailure) as failure:
+                session.run(command, UP if command == "up" else (), self.arm, self.config, self.ids, no_wait(self.arm))
+            self.assertEqual(failure.exception.status, 403)
+            self.assertEqual(self.arm.writes, [])
+            self.assertNotIn("skip=", out.getvalue())
+
+    def test_the_account_is_read_with_its_own_api_version(self):
+        versions = {}
+        real_get = self.arm.get
+        def get(resource, version):
+            versions[resource] = version
+            return real_get(resource, version)
+        self.arm.get = get
+        self.run_command("status")
+        self.assertEqual((versions[FOUNDRY], versions[STATE], versions[VAULT]), ("2024-10-01", "2023-05-01", "2023-07-01"))
+
+    def test_the_account_must_report_its_connection_list(self):
+        for value in (None, {}, ["x"], "none"):
+            self.setUp()
+            if value is None:
+                del self.arm.resources[FOUNDRY]["properties"]["privateEndpointConnections"]
+            else:
+                self.arm.resources[FOUNDRY]["properties"]["privateEndpointConnections"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(Rejected, "connections are unreadable"):
+                self.run_command("up")
+            self.assertEqual(self.arm.writes, [])
+
+    def test_a_foreign_connection_on_the_account_is_a_refusal_not_a_skip(self):
+        self.arm.foreign_connection(FOUNDRY)
+        for command in ("up", "status"):
+            with self.subTest(command=command), self.assertRaises(session.SessionFailure) as failure:
+                self.run_command(command)
+            self.assertEqual(str(failure.exception), "connection from outside the lab found")
+            self.assertEqual(failure.exception.fields, {"foreign_foundry": 1, "foreign_state": 0, "foreign_vault": 0})
+            self.assertEqual(self.arm.writes, [])
+
+    def test_another_lab_endpoint_on_the_account_is_foreign(self):
+        self.arm.resources[FOUNDRY]["properties"]["privateEndpointConnections"] = [{"properties": {"privateEndpoint": {"id": STATE_ENDPOINT}}}]
+        with self.assertRaises(session.SessionFailure) as failure:
+            self.run_command("up")
+        self.assertEqual(failure.exception.fields["foreign_foundry"], 1)
+        self.assertEqual(self.arm.writes, [])
+
+    def test_the_foundry_endpoint_must_be_approved_at_creation(self):
+        self.arm = FakeArm()
+        self.run_command("up")                 # the state endpoint exists and is approved
+        self.arm.create_account()
+        self.arm.approval = "Pending"
+        self.arm.calls.clear()
+        with self.assertRaises(session.SessionFailure) as failure:
+            self.run_command("up")
+        self.assertEqual(str(failure.exception), "session endpoint was not approved at creation")
+        self.assertEqual(failure.exception.fields, {"endpoint": "pe-idejon-lab-foundry", "connection": "Pending"})
+        self.assertEqual(self.arm.writes, [("PUT", FOUNDRY_ENDPOINT)])
+
+    def test_each_foundry_difference_is_refused_and_nothing_is_written(self):
+        configurations = lambda endpoint: endpoint["properties"]["ipConfigurations"]
+        changes = {
+            "tag": lambda e: e["tags"].update(lifecycle="permanent"),
+            "subnet": lambda e: e["properties"]["subnet"].update(id=SUBNET + "-other"),
+            "target": lambda e: e["properties"]["privateLinkServiceConnections"][0]["properties"].update(privateLinkServiceId=FOUNDRY + "2"),
+            "approval": lambda e: e["properties"].update(manualPrivateLinkServiceConnections=[{"properties": {}}]),
+        }
+        addresses = {
+            "a member at another address": lambda e: configurations(e)[1]["properties"].update(privateIPAddress="10.64.2.9"),
+            "a member missing": lambda e: configurations(e).pop(),
+            "a member renamed": lambda e: configurations(e)[2]["properties"].update(memberName="fourth"),
+            "two members swapped": lambda e: (configurations(e)[0]["properties"].update(privateIPAddress="10.64.2.7"),
+                                              configurations(e)[1]["properties"].update(privateIPAddress="10.64.2.6")),
+            "one member three times": lambda e: e["properties"].update(ipConfigurations=[configurations(e)[0]] * 3),
+            "a fourth configuration": lambda e: configurations(e).append({"properties": {"groupId": "account", "memberName": "fourth", "privateIPAddress": "10.64.2.9"}}),
+            "another group": lambda e: configurations(e)[0]["properties"].update(groupId="blob"),
+        }
+        for name, change in {**changes, **{name: change for name, change in addresses.items()}}.items():
+            self.setUp()
+            self.run_command("up")
+            change(self.arm.resources[FOUNDRY_ENDPOINT])
+            self.arm.calls.clear()
+            with self.subTest(name=name), self.assertRaises(session.SessionFailure) as failure:
+                self.run_command("up")
+            self.assertEqual(str(failure.exception), "session endpoint differs from its definition")
+            self.assertEqual(failure.exception.fields, {"endpoint": "pe-idejon-lab-foundry", "differs": name if name in changes else "address"})
+            self.assertEqual(self.arm.writes, [])
+
+    def test_the_zone_group_must_hold_exactly_the_three_zones(self):
+        zones = lambda: self.arm.resources[FOUNDRY_GROUP]["properties"]["privateDnsZoneConfigs"]
+        changes = {
+            "a zone missing": lambda: zones().pop(),
+            "a zone replaced": lambda: zones()[0]["properties"].update(privateDnsZoneId=ZONES + "privatelink.blob.core.windows.net"),
+            "one zone three times": lambda: self.arm.resources[FOUNDRY_GROUP]["properties"].update(privateDnsZoneConfigs=[zones()[0]] * 3),
+            "a fourth zone": lambda: zones().append({"properties": {"privateDnsZoneId": ZONES + "privatelink.blob.core.windows.net"}}),
+            "a zone without an id": lambda: zones()[1]["properties"].pop("privateDnsZoneId"),
+        }
+        for name, change in changes.items():
+            self.setUp()
+            self.run_command("up")
+            change()
+            self.arm.calls.clear()
+            with self.subTest(name=name), self.assertRaises(session.SessionFailure) as failure:
+                self.run_command("up")
+            self.assertEqual((str(failure.exception), failure.exception.fields), ("session zone group differs from its definition", {"endpoint": "pe-idejon-lab-foundry"}))
+            self.assertEqual(self.arm.writes, [])
+        # Order and letter case are Azure's to choose.
+        self.setUp()
+        self.run_command("up")
+        self.arm.resources[FOUNDRY_GROUP]["properties"]["privateDnsZoneConfigs"] = [
+            {"properties": {"privateDnsZoneId": item["properties"]["privateDnsZoneId"].upper()}} for item in reversed(zones())]
+        self.arm.calls.clear()
+        self.run_command("up")
+        self.assertEqual(self.arm.writes, [])
+
+    def test_the_interface_must_hold_exactly_the_three_addresses(self):
+        interface = FOUNDRY_ENDPOINT.replace("/privateEndpoints/", "/networkInterfaces/") + "-nic"
+        configurations = lambda: self.arm.resources[interface]["properties"]["ipConfigurations"]
+        changes = {
+            "an address missing": lambda: configurations().pop(),
+            "another address": lambda: configurations()[0]["properties"].update(privateIPAddress="10.64.2.9"),
+            "an address without a value": lambda: configurations()[0]["properties"].pop("privateIPAddress"),
+            "no addresses": lambda: configurations().clear(),
+        }
+        for name, change in changes.items():
+            self.setUp()
+            self.run_command("up")
+            change()
+            with self.subTest(name=name), self.assertRaises(session.SessionFailure) as failure:
+                self.run_command("up")
+            self.assertEqual(failure.exception.fields, {"endpoint": "pe-idejon-lab-foundry", "differs": "interface-address"})
+        self.setUp()
+        self.run_command("up")
+        configurations().reverse()
+        self.run_command("up")
+
+    def test_a_failed_foundry_endpoint_is_replaced_once_and_the_state_endpoint_is_left(self):
+        self.arm = FakeArm()
+        self.run_command("up")
+        self.arm.create_account()
+        self.arm.failing = 1
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(session.SessionFailure, "failed to provision"):
+            session.run("up", UP, self.arm, self.config, self.ids, no_wait(self.arm))
+        self.arm.calls.clear()
+        fields, _ = self.run_command("up")
+        self.assertEqual(self.arm.writes, [("DELETE", FOUNDRY_ENDPOINT), ("PUT", FOUNDRY_ENDPOINT), ("PUT", FOUNDRY_GROUP)])
+        self.assertEqual(fields["written"], "pe-idejon-lab-foundry:failed-endpoint-delete,pe-idejon-lab-foundry:endpoint,pe-idejon-lab-foundry:zone-group")
+        self.assertEqual(len(self.arm.resources[FOUNDRY]["properties"]["privateEndpointConnections"]), 1)
+
+    def test_a_foundry_endpoint_made_by_hand_is_refused_and_left_alone(self):
+        self.arm.terraform_endpoint(FOUNDRY_ENDPOINT, FOUNDRY, "account", "10.64.2.6")
+        with self.assertRaises(session.SessionFailure) as failure:
+            self.run_command("up")
+        self.assertEqual(str(failure.exception), "session endpoint differs from its definition")
+        self.assertEqual(failure.exception.fields, {"endpoint": "pe-idejon-lab-foundry", "differs": "address,approval,tag,target"})
+        # The state endpoint comes first in the set and is made; the endpoint made by hand is not touched, and `down` leaves it.
+        self.assertEqual(self.arm.writes, [("PUT", STATE_ENDPOINT), ("PUT", STATE_ENDPOINT + "/privateDnsZoneGroups/blob")])
+        self.run_command("down")
+        self.assertIn(FOUNDRY_ENDPOINT, self.arm.resources)
+
+
+class FoundryDownAndStatusTests(FoundryFixture):
+    def test_down_removes_all_three_session_endpoints(self):
+        self.run_command("up")
+        self.run_command("up", vault=True)
+        self.arm.calls.clear()
+        fields, out = self.run_command("down")
+        self.assertEqual(sorted(self.arm.writes), [("DELETE", STATE_ENDPOINT), ("DELETE", FOUNDRY_ENDPOINT), ("DELETE", VAULT_ENDPOINT)])
+        self.assertEqual(fields["removed"], "pe-idejon-lab-environment-state,pe-idejon-lab-foundry,pe-idejon-lab-seed-vault")
+        self.assertEqual((fields["endpoints"], fields["session_endpoints"]), (0, 0))
+        self.assertNotIn("skipped", fields)
+        self.assertIn("target=foundry connections=0 foreign=0", out)
+        self.assertIsNone(PRIVATE.search(out), out)
+
+    def test_down_removes_the_foundry_endpoint_whatever_the_receipt_says(self):
+        # A tagged endpoint is removed by its tag: an older receipt, or an account that has been deleted, changes nothing.
+        self.run_command("up")
+        for change in (lambda: self.config.update(receipt()), lambda: self.arm.resources.pop(FOUNDRY)):
+            change()
+            self.ids = session.layout(self.config)
+        fields, out = self.run_command("down")
+        self.assertEqual(fields["removed"], "pe-idejon-lab-environment-state,pe-idejon-lab-foundry")
+        self.assertNotIn(FOUNDRY_ENDPOINT, self.arm.resources)
+        self.assertNotIn("target=foundry", out)
+
+    def test_status_lists_the_foundry_endpoint_and_its_target(self):
+        self.run_command("up")
+        self.arm.calls.clear()
+        fields, out = self.run_command("status")
+        self.assertEqual(self.arm.writes, [])
+        self.assertNotIn("skipped", fields)
+        self.assertIn("endpoint=pe-idejon-lab-foundry session=true provisioning=Succeeded approval=automatic connection=Approved address=" + FOUNDRY_ADDRESSES, out)
+        self.assertIn("target=foundry connections=1 foreign=0", out)
+
+    def test_a_foundry_endpoint_with_other_addresses_does_not_print_them(self):
+        self.run_command("up")
+        interface = FOUNDRY_ENDPOINT.replace("/privateEndpoints/", "/networkInterfaces/") + "-nic"
+        self.arm.resources[interface]["properties"]["ipConfigurations"][0]["properties"]["privateIPAddress"] = "10.64.2.77"
+        _, out = self.run_command("status")
+        self.assertIn("endpoint=pe-idejon-lab-foundry session=true provisioning=Succeeded approval=automatic connection=Approved address=other", out)
+        self.assertNotIn("10.64.2.77", out)
+        # Two of the three is not the defined set either.
+        self.arm.resources[interface]["properties"]["ipConfigurations"].pop(0)
+        _, out = self.run_command("status")
+        self.assertIn("pe-idejon-lab-foundry session=true provisioning=Succeeded approval=automatic connection=Approved address=other", out)
 
 
 class SettleTests(unittest.TestCase):
@@ -971,7 +1428,7 @@ class MainTests(unittest.TestCase):
         arm.put = refuse
         code, out, _ = self.main(["up"], arm=arm)
         self.assertEqual(code, 1)
-        self.assertEqual(out, "target=state connections=0 foreign=0\ntarget=vault connections=0 foreign=0\n"
+        self.assertEqual(out, "skip=foundry:not-in-receipt\ntarget=state connections=0 foreign=0\ntarget=vault connections=0 foreign=0\n"
                               "status=rejected\nazure_actions=Microsoft.Storage/storageAccounts/PrivateEndpointConnectionsApproval/action\n"
                               "azure_error_code=LinkedAuthorizationFailed\ncode=remote-failure\nhttp_status=403\nstage=up\n")
 
@@ -1029,6 +1486,111 @@ class MainTests(unittest.TestCase):
         # The only messages taken over from cloud.py, to give them a reason that fits this script.
         self.assertEqual(set(session.SESSION_REASONS) - raised, {"remote request rejected", "redirects are forbidden"})
         self.assertTrue(set(session.SESSION_REASONS) - raised <= set(protocol._CODES))
+
+
+class FoundryMainTests(unittest.TestCase):
+    main = MainTests.main
+
+    def test_up_with_the_foundry_receipt_prints_exactly_this(self):
+        code, out, arm = self.main(["up"], arm=FakeArm(foundry=True), load_config=foundry_receipt)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out, "".join(line + "\n" for line in (
+            "wrote=pe-idejon-lab-environment-state:endpoint", "wrote=pe-idejon-lab-environment-state:zone-group",
+            "wrote=pe-idejon-lab-foundry:endpoint", "wrote=pe-idejon-lab-foundry:zone-group",
+            "endpoint=pe-idejon-lab-environment-state session=true provisioning=Succeeded approval=automatic connection=Approved address=10.64.2.5",
+            "endpoint=pe-idejon-lab-foundry session=true provisioning=Succeeded approval=automatic connection=Approved address=" + FOUNDRY_ADDRESSES,
+            "target=foundry connections=1 foreign=0", "target=state connections=1 foreign=0", "target=vault connections=0 foreign=0",
+            "status=session-up-ok", "endpoints=2", "session_endpoints=2", "skipped=nothing",
+            "written=pe-idejon-lab-environment-state:endpoint,pe-idejon-lab-environment-state:zone-group,pe-idejon-lab-foundry:endpoint,pe-idejon-lab-foundry:zone-group")))
+        self.assertEqual(self.writable, [ENDPOINTS])
+        code, out, _ = self.main(["up"], arm=arm, load_config=foundry_receipt)
+        self.assertIn("status=session-up-ok\nendpoints=2\nsession_endpoints=2\nskipped=nothing\nwritten=nothing\n", out)
+
+    def test_up_says_why_foundry_was_skipped(self):
+        deferred = foundry_receipt()
+        deferred["session_grants"]["foundation_targets"]["openai_dns_zone"]["grant_deferred"] = True
+        cases = {"not-in-receipt": (receipt, FakeArm(foundry=True)), "grant-deferred": (lambda: deferred, FakeArm(foundry=True)),
+                 "target-absent": (foundry_receipt, FakeArm())}
+        for reason, (config, arm) in cases.items():
+            with self.subTest(reason=reason):
+                code, out, _ = self.main(["up"], arm=arm, load_config=config)
+                self.assertEqual(code, 0, out)
+                self.assertTrue(out.startswith("skip=foundry:" + reason + "\nwrote=pe-idejon-lab-environment-state:endpoint\n"), out)
+                self.assertTrue(out.endswith("status=session-up-ok\nendpoints=1\nsession_endpoints=1\nskipped=foundry:" + reason + "\n"
+                                             "written=pe-idejon-lab-environment-state:endpoint,pe-idejon-lab-environment-state:zone-group\n"), out)
+                self.assertNotIn(FOUNDRY_ENDPOINT, arm.resources)
+                self.assertIsNone(PRIVATE.search(out), out)
+
+    def test_the_other_commands_never_print_a_skip(self):
+        for argv in (["status"], ["down"], ["up-vault"]):
+            for config in (receipt, foundry_receipt):
+                with self.subTest(argv=argv, config=config.__name__):
+                    code, out, _ = self.main(argv, load_config=config)
+                    self.assertEqual(code, 0, out)
+                    self.assertNotIn("skip", out)
+
+    def test_a_refused_account_read_names_the_azure_code_and_action_only(self):
+        arm = FakeArm(foundry=True)
+        real_get = arm.get
+        def get(resource, version):
+            if resource == FOUNDRY:
+                raise RemoteHTTPFailure(403, None, "AuthorizationFailed", ("Microsoft.CognitiveServices/accounts/read",))
+            return real_get(resource, version)
+        arm.get = get
+        code, out, _ = self.main(["up"], arm=arm, load_config=foundry_receipt)
+        self.assertEqual((code, arm.writes), (1, []))
+        self.assertEqual(out, "status=rejected\nazure_actions=Microsoft.CognitiveServices/accounts/read\nazure_error_code=AuthorizationFailed\n"
+                              "code=remote-failure\nhttp_status=403\nstage=up\n")
+
+    def test_a_wrong_foundry_value_stops_only_the_command_that_creates_the_foundry_endpoint(self):
+        def wrong():
+            config = foundry_receipt()
+            config["environments"]["dev01"]["foundry"]["account_id"] = FOUNDRY.replace("rg-fixture-dev01", "rg-fixture-management")
+            return config
+
+        def partial():
+            config = foundry_receipt()
+            config["session_grants"]["foundation_targets"].pop("openai_dns_zone")
+            return config
+        for config in (wrong, partial):
+            code, out, arm = self.main(["up"], load_config=config)
+            self.assertEqual((code, arm.calls, out), (1, [], "status=rejected\ncode=target-mismatch\nstage=configuration\n"))
+            # The nightly removal, listing and the vault session must not depend on a Foundry value.
+            for argv, status in ((["status"], "session-status-ok"), (["down"], "session-down-ok"), (["up-vault"], "session-up-ok")):
+                with self.subTest(config=config.__name__, argv=argv):
+                    code, out, arm = self.main(argv, arm=FakeArm(foundry=True), load_config=config)
+                    self.assertEqual(code, 0, out)
+                    self.assertIn("status=" + status + "\n", out)
+                    self.assertNotIn(("GET", FOUNDRY), arm.calls)
+                    self.assertNotIn("target=foundry", out)
+
+    def test_down_with_a_wrong_foundry_value_still_removes_the_foundry_endpoint(self):
+        arm = FakeArm(foundry=True)
+        self.assertEqual(self.main(["up"], arm=arm, load_config=foundry_receipt)[0], 0)
+
+        def wrong():
+            config = foundry_receipt()
+            config["environments"]["dev01"]["foundry"]["account_id"] = FOUNDRY + "/projects/x"
+            return config
+        code, out, _ = self.main(["down"], arm=arm, load_config=wrong)
+        self.assertEqual(code, 0, out)
+        self.assertIn("removed=pe-idejon-lab-environment-state,pe-idejon-lab-foundry\n", out)
+        self.assertIn("session_endpoints=0\n", out)
+
+    def test_the_vault_session_never_reads_the_foundry_account(self):
+        # Not even with a good receipt: `up-vault` does not create the Foundry endpoint, so a failed Foundry read cannot stop it.
+        arm = FakeArm(foundry=True)
+        code, out, arm = self.main(["up-vault"], arm=arm, load_config=foundry_receipt)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn(("GET", FOUNDRY), arm.calls)
+        self.assertNotIn("target=foundry", out)
+        self.assertIn("target=state connections=1 foreign=0\ntarget=vault connections=1 foreign=0\n", out)
+        # `status` and `down` do read it, so a connection from outside the lab is still found.
+        for argv in (["status"], ["down"]):
+            code, out, arm = self.main(argv, arm=FakeArm(foundry=True), load_config=foundry_receipt)
+            self.assertEqual(code, 0, out)
+            self.assertIn(("GET", FOUNDRY), arm.calls)
+            self.assertIn("target=foundry connections=0 foreign=0\n", out)
 
 
 class CloudTests(unittest.TestCase):

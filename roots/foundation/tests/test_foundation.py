@@ -759,8 +759,11 @@ class SessionEndpoints(unittest.TestCase):
 
     def test_the_session_addresses_are_in_the_private_endpoints_subnet(self):
         source = (ROOT.parents[1] / "scripts/session.py").read_text()
-        addresses = re.findall(r'"address": "([0-9.]+)"', source)
-        self.assertEqual(sorted(addresses), ["10.64.2.4", "10.64.2.5"])
+        # Every address in the endpoint table: one per required member of each endpoint's target.
+        table = source.split("\nENDPOINTS = {\n")[1].split("\n}\n")[0]
+        addresses = re.findall(r'"[a-z]+": "([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)"', table)
+        self.assertEqual(sorted(addresses), ["10.64.2.4", "10.64.2.5", "10.64.2.6", "10.64.2.7", "10.64.2.8"])
+        self.assertEqual(re.findall(r"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+", source.replace(table, "")), [])
         subnet = ipaddress.ip_network("10.64.2.0/24")
         # Azure keeps the first four addresses and the last one of every subnet.
         usable = list(subnet.hosts())[3:]
